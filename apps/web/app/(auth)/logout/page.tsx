@@ -9,23 +9,34 @@ import { useState } from "react";
 import PageShell from "../../components/layout/page-shell";
 import { Button } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
-import { apiFetch } from "../../lib/api";
+import { apiErrorMessage, apiFetch, NETWORK_ERROR_MESSAGE } from "../../lib/api";
 import { flushPendingSaves } from "../../lib/pending-saves";
 
 // Sign-out needs an explicit click: logout revokes every session of the user, so merely loading this page
 // (for example from a link or redirect on another site) must not trigger it.
 export default function LogoutPage() {
   const [signingOut, setSigningOut] = useState(false);
+  const [error, setError] = useState("");
 
   const signOut = async () => {
     if (signingOut) return;
     setSigningOut(true);
+    setError("");
     // Let any audit workspace finish saving before the session is revoked.
     await flushPendingSaves();
     try {
-      await apiFetch("/auth/logout", { method: "POST" });
+      const res = await apiFetch("/auth/logout", { method: "POST" });
+      // 401: the session is already gone, which is what sign-out wants.
+      if (!res.ok && res.status !== 401) {
+        setError(await apiErrorMessage(res, "Sign-out failed. Your session may still be active."));
+        setSigningOut(false);
+        return;
+      }
     } catch {
-      // still leave the page if the API is unreachable
+      // Do not pretend the session ended: it may still be valid on the server.
+      setError(`Sign-out failed. Your session may still be active. ${NETWORK_ERROR_MESSAGE}`);
+      setSigningOut(false);
+      return;
     }
     window.location.replace("/login");
   };
@@ -45,9 +56,14 @@ export default function LogoutPage() {
                 : "This ends your session on every device you are signed in on."}
             </p>
           </div>
+          {error ? (
+            <p role="alert" className="text-sm text-danger-fg">
+              {error}
+            </p>
+          ) : null}
           <div className="flex gap-3">
             <Button type="button" onClick={() => void signOut()} disabled={signingOut}>
-              Sign out
+              {error ? "Try again" : "Sign out"}
             </Button>
             {!signingOut ? (
               <Link

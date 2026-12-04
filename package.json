@@ -29,10 +29,12 @@
     "typecheck": "tsc --noEmit -p apps/api/tsconfig.json && tsc --noEmit -p apps/web/tsconfig.json",
     "test:unit": "bun test apps/api/src apps/api/scripts apps/web/app/lib",
     "health:readiness": "bash ./scripts/health-readiness.sh",
-    "integration:test": "bash ./scripts/integration-test.sh"
+    "integration:test": "bash ./scripts/integration-test.sh",
+    "adversarial:test": "bash ./scripts/adversarial-test.sh"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.15",
+    "fast-check": "^4.11.0",
     "typescript": "5.8.3"
   }
 }

@@ -131,6 +131,25 @@ export const changedAssessmentItems = (current: string, saved: string): Assessme
 
 export const detailsPayloadFromSnapshot = (snapshot: string): DetailEdit[] => parseList<DetailEdit>(snapshot);
 
+/** Detail items in `current` that differ from the last saved snapshot (the API upserts each item independently). */
+export const changedDetailItems = (current: string, saved: string): DetailEdit[] => {
+  const previous = new Map(parseList<DetailEdit>(saved).map((item) => [item.fieldKey, JSON.stringify(item)]));
+  return parseList<DetailEdit>(current).filter((item) => previous.get(item.fieldKey) !== JSON.stringify(item));
+};
+
+/** Normalized JSON of one assessment row, comparable with rows inside an assessments snapshot. */
+export const assessmentRowJson = (row: unknown): string =>
+  JSON.stringify(normalizeAssessmentItems({ row: row as any })[0]);
+
+/** Normalized JSON of one detail row, comparable with rows inside a details snapshot. */
+export const detailRowJson = (row: unknown): string => JSON.stringify(normalizeDetailItems({ row: row as any })[0]);
+
+/** Row key -> normalized row JSON for a list snapshot (assessments by requirementCode, details by fieldKey). */
+export const rowsByKey = (snapshot: string, keyField: "requirementCode" | "fieldKey"): Map<string, string> =>
+  new Map(
+    parseList<Record<string, unknown>>(snapshot).map((item) => [String(item[keyField] ?? ""), JSON.stringify(item)]),
+  );
+
 export const conclusionPayloadFromSnapshot = (snapshot: string): { conclusionText: string } => {
   try {
     return { conclusionText: String(JSON.parse(snapshot)?.conclusionText ?? "") };

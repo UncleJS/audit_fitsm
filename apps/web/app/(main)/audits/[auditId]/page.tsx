@@ -10,6 +10,7 @@ import type React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityPanel } from "../../../components/audit-workspace/activity-panel";
 import { ConclusionPanel } from "../../../components/audit-workspace/conclusion-panel";
+import { ConflictBanner, type ConflictRow } from "../../../components/audit-workspace/conflict-banner";
 import { DetailsPanel } from "../../../components/audit-workspace/details-panel";
 import { ExportsPanel } from "../../../components/audit-workspace/exports-panel";
 import { ProcessMobileNav, ProcessSidebarNav } from "../../../components/audit-workspace/process-nav";
@@ -22,13 +23,18 @@ import { Button } from "../../../components/ui/button";
 import { Card, CardContent } from "../../../components/ui/card";
 import { apiErrorMessage, apiFetch, downloadFile, NETWORK_ERROR_MESSAGE } from "../../../lib/api";
 import {
+  type AssessmentEdit,
+  assessmentRowJson,
   assessmentsSnapshotOf,
   changedAssessmentItems,
+  changedDetailItems,
   conclusionPayloadFromSnapshot,
   conclusionSnapshotOf,
-  detailsPayloadFromSnapshot,
+  type DetailEdit,
+  detailRowJson,
   detailsSnapshotOf,
   editsFromWorkspace,
+  rowsByKey,
   type ScoredCount,
   scopePayloadFromSnapshot,
   scopeSnapshotOf,
@@ -37,6 +43,19 @@ import {
   WORKSPACE_SECTIONS,
   type WorkspaceSection,
 } from "../../../lib/audit-snapshots";
+import {
+  basesAfterSave,
+  basesFromWorkspace,
+  isTransientStatus,
+  mergeAfterConflict,
+  parseConflicts,
+  type RowKeyField,
+  SAVE_REQUEST_TIMEOUT_MS,
+  SINGLE_ROW_KEY,
+  type WorkspaceBases,
+  withBase,
+  withServerValues,
+} from "../../../lib/autosave-conflicts";
 import { formatDateOnly, formatLocalTimestamp } from "../../../lib/date-format";
 import { decodeHtmlEntities } from "../../../lib/text-format";
 import { reserveKeepaliveBudget, type SaveOutcome, useAuditAutosave } from "./use-audit-workspace";
@@ -44,6 +63,23 @@ import { reserveKeepaliveBudget, type SaveOutcome, useAuditAutosave } from "./us
 const AUTOSAVE_DELAY_MS = 1500;
 
 type LoadState = "loading" | "ready" | "error" | "not_found";
+
+type ConflictSection = "assessments" | "details" | "conclusion";
+type ConflictState = Record<ConflictSection, Record<string, ConflictRow>>;
+const NO_CONFLICTS: ConflictState = { assessments: {}, details: {}, conclusion: {} };
+const CONFLICT_KEY_FIELD: Record<ConflictSection, RowKeyField | null> = {
+  assessments: "requirementCode",
+  details: "fieldKey",
+  conclusion: null,
+};
+const isConflictSection = (section: WorkspaceSection): section is ConflictSection => section !== "scope";
+const assessmentKey = (row: any): string => String(row?.requirementCode ?? "");
+const detailKey = (row: any): string => String(row?.fieldKey ?? "");
+const serverValuesOf = (rows: Record<string, ConflictRow>) =>
+  Object.fromEntries(Object.entries(rows).map(([key, row]) => [key, row.serverValue]));
+
+const prefersReducedMotion = (): boolean =>
+  typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
 
 const SECTION_ENDPOINT: Record<WorkspaceSection, string> = {
   scope: "scope-targets",
@@ -115,7 +151,13 @@ export default function AuditWorkspacePage() {
   const stickyBarRef = useRef<HTMLDivElement | null>(null);
   const [message, setMessage] = useState("");
   const [lastSavedAt, setLastSavedAt] = useState("");
+  const [announcement, setAnnouncement] = useState("");
+  const [conflicts, setConflicts] = useState<ConflictState>(NO_CONFLICTS);
   const loadRequestRef = useRef(0);
+  // Optimistic-concurrency bases (last seen updated instant per row) sent with every save.
+  const basesRef = useRef<WorkspaceBases>({ assessments: new Map(), details: new Map(), conclusion: new Map() });
+  const conflictsRef = useRef(conflicts);
+  conflictsRef.current = conflicts;
 
   const canEdit = workspace?.permissions?.canEdit ?? false;
   const canLeadEdit = workspace?.permissions?.canLeadEdit ?? false;
@@ -130,10 +172,174 @@ export default function AuditWorkspacePage() {
       ? "Audit is completed and locked for non-lead roles."
       : `You do not have permission to ${action}.`;
 
+  // Autosave works on "effective" snapshots: rows held back by a conflict count as the server's
+  // value, so they are never resent on their own; the user resolves them with Overwrite / Discard.
   const scopeSnapshot = useMemo(() => scopeSnapshotOf(scopeEdits), [scopeEdits]);
-  const assessmentsSnapshot = useMemo(() => assessmentsSnapshotOf(edits), [edits]);
-  const detailsSnapshot = useMemo(() => detailsSnapshotOf(detailEdits), [detailEdits]);
-  const conclusionSnapshot = useMemo(() => conclusionSnapshotOf(conclusionEdit), [conclusionEdit]);
+  const assessmentsSnapshot = useMemo(
+    () => assessmentsSnapshotOf(withServerValues(edits, serverValuesOf(conflicts.assessments), assessmentKey)),
+    [edits, conflicts.assessments],
+  );
+  const detailsSnapshot = useMemo(
+    () => detailsSnapshotOf(withServerValues(detailEdits, serverValuesOf(conflicts.details), detailKey)),
+    [detailEdits, conflicts.details],
+  );
+  const conclusionSnapshot = useMemo(
+    () =>
+      conclusionSnapshotOf(
+        conflicts.conclusion[SINGLE_ROW_KEY] ? conflicts.conclusion[SINGLE_ROW_KEY].serverValue : conclusionEdit,
+      ),
+    [conclusionEdit, conflicts.conclusion],
+  );
+  const conflictRows = [
+    ...Object.values(conflicts.assessments).map((row) => ({ section: "assessments" as const, row })),
+    ...Object.values(conflicts.details).map((row) => ({ section: "details" as const, row })),
+    ...Object.values(conflicts.conclusion).map((row) => ({ section: "conclusion" as const, row })),
+  ];
+
+  /**
+   * Conflict reload: fetches the latest workspace and merges it row by row into `section`. Returns how many
+   * rows are real conflicts, or null when the workspace could not be loaded.
+   */
+  const reloadAfterConflict = async (
+    section: ConflictSection,
+    saved: string,
+    entries: { key: string; currentUpdatedUTC: string | null }[],
+  ): Promise<number | null> => {
+    let data: any;
+    try {
+      const res = await apiFetch(`/audits/${auditId}/workspace`);
+      if (!res.ok) return null;
+      data = await res.json();
+    } catch {
+      return null;
+    }
+    const next = editsFromWorkspace(data);
+    const serverBases = basesFromWorkspace(data);
+    // A row whose stored value equals what this tab sent is our own earlier write (e.g. a save that committed
+    // but timed out on the client): not a conflict. It takes the server's base so the retry goes through.
+    const sentRows = section === "conclusion" ? null : rowsByKey(saved, CONFLICT_KEY_FIELD[section] as RowKeyField);
+    const isOwnWrite = (key: string): boolean => {
+      if (section === "conclusion") return conclusionSnapshotOf(next.conclusionEdit) === saved;
+      if (section === "assessments") {
+        const serverRow = Object.values(next.edits).find((row) => row.requirementCode === key);
+        return serverRow !== undefined && sentRows?.get(key) === assessmentRowJson(serverRow);
+      }
+      const serverRow = next.detailEdits[key];
+      return serverRow !== undefined && sentRows?.get(key) === detailRowJson(serverRow);
+    };
+    const realEntries = entries.filter((entry) => {
+      if (!isOwnWrite(entry.key)) return true;
+      basesRef.current[section].set(entry.key, serverBases[section].get(entry.key) ?? entry.currentUpdatedUTC);
+      return false;
+    });
+    entries = realEntries;
+    const conflicted = new Set(entries.map((entry) => entry.key));
+    const fresh: Record<string, ConflictRow> = {};
+    const labelOfDetail = (key: string) =>
+      decodeHtmlEntities((data?.details ?? []).find((detail: any) => String(detail?.field_key) === key)?.label ?? key);
+
+    for (const entry of entries) {
+      const serverUpdatedUTC = serverBases[section].get(entry.key) ?? entry.currentUpdatedUTC;
+      if (section === "assessments") {
+        const serverRow = Object.values(next.edits).find((row) => row.requirementCode === entry.key);
+        if (!serverRow) continue;
+        fresh[entry.key] = {
+          key: entry.key,
+          label: `Requirement ${entry.key}`,
+          serverValue: serverRow,
+          serverUpdatedUTC,
+        };
+      } else if (section === "details") {
+        const serverRow = next.detailEdits[entry.key];
+        if (!serverRow) continue;
+        fresh[entry.key] = {
+          key: entry.key,
+          label: `Audit detail "${labelOfDetail(entry.key)}"`,
+          serverValue: serverRow,
+          serverUpdatedUTC,
+        };
+      } else {
+        fresh[entry.key] = { key: entry.key, label: "Conclusion", serverValue: next.conclusionEdit, serverUpdatedUTC };
+      }
+    }
+
+    // Rows that now equal the server row take its base; rows the user changed keep their old base.
+    const takeBases = <R,>(
+      merged: Record<string, R>,
+      server: Record<string, R>,
+      keyOf: (row: R) => string,
+      rowJson: (row: R) => string,
+    ) => {
+      for (const [id, serverRow] of Object.entries(server)) {
+        const key = keyOf(serverRow);
+        if (!conflicted.has(key) && merged[id] !== undefined && rowJson(merged[id]) === rowJson(serverRow)) {
+          basesRef.current[section].set(key, serverBases[section].get(key));
+        }
+      }
+    };
+    // Untouched rows take the server value; rows the user changed (and conflicted rows) keep the local edit.
+    if (section === "assessments") {
+      setEdits((prev) => {
+        const merged = mergeAfterConflict<AssessmentEdit>({
+          local: prev,
+          server: next.edits,
+          savedRows: rowsByKey(saved, "requirementCode"),
+          keyOf: assessmentKey,
+          rowJson: assessmentRowJson,
+          conflicted,
+        });
+        takeBases(merged, next.edits, assessmentKey, assessmentRowJson);
+        return merged;
+      });
+    } else if (section === "details") {
+      setDetailEdits((prev) => {
+        const merged = mergeAfterConflict<DetailEdit>({
+          local: prev,
+          server: next.detailEdits,
+          savedRows: rowsByKey(saved, "fieldKey"),
+          keyOf: detailKey,
+          rowJson: detailRowJson,
+          conflicted,
+        });
+        takeBases(merged, next.detailEdits, detailKey, detailRowJson);
+        return merged;
+      });
+    }
+    setWorkspace(data);
+    setConflicts((prev) => ({ ...prev, [section]: { ...prev[section], ...fresh } }));
+    autosave.setBaseline(section, snapshotsOf(next)[section]);
+    return entries.length;
+  };
+
+  const resolveConflict = (section: ConflictSection, key: string, choice: "overwrite" | "discard") => {
+    const row = conflictsRef.current[section][key];
+    if (!row) return;
+    // Either way the next save is based on the version the user was shown.
+    basesRef.current[section].set(key, row.serverUpdatedUTC);
+    if (choice === "discard") {
+      if (section === "assessments") {
+        setEdits((prev) => {
+          const id = Object.keys(prev).find((candidate) => assessmentKey(prev[candidate]) === key);
+          return id ? { ...prev, [id]: row.serverValue } : prev;
+        });
+      } else if (section === "details") {
+        setDetailEdits((prev) => ({ ...prev, [key]: row.serverValue }));
+      } else {
+        setConclusionEdit(String(row.serverValue ?? ""));
+      }
+    }
+    setConflicts((prev) => {
+      const { [key]: _resolved, ...rest } = prev[section];
+      return { ...prev, [section]: rest };
+    });
+    autosave.clearFailure(section);
+    setAnnouncement(
+      choice === "overwrite"
+        ? `${row.label}: saving your version over the other change.`
+        : `${row.label}: your version was discarded; showing the latest saved version.`,
+    );
+    if (choice === "overwrite") autosave.requestSave(section);
+  };
 
   const sendSection = async (
     section: WorkspaceSection,
@@ -142,33 +348,95 @@ export default function AuditWorkspacePage() {
     options: { keepalive?: boolean },
   ): Promise<SaveOutcome> => {
     let body: unknown;
+    let sentKeys: string[] = [];
+    const bases = basesRef.current;
     if (section === "scope") {
       body = { items: scopePayloadFromSnapshot(snapshot) };
     } else if (section === "assessments") {
       const items = changedAssessmentItems(snapshot, saved);
-      if (items.length === 0) return { ok: true };
-      body = { items };
+      if (items.length === 0) return { ok: true, skipped: true };
+      sentKeys = items.map((item) => item.requirementCode);
+      body = { items: items.map((item) => withBase(item, bases.assessments.get(item.requirementCode))) };
     } else if (section === "details") {
-      body = { items: detailsPayloadFromSnapshot(snapshot) };
+      // Only changed fields: the API upserts each item independently.
+      const items = changedDetailItems(snapshot, saved);
+      if (items.length === 0) return { ok: true, skipped: true };
+      sentKeys = items.map((item) => item.fieldKey);
+      body = { items: items.map((item) => withBase(item, bases.details.get(item.fieldKey))) };
     } else {
-      body = conclusionPayloadFromSnapshot(snapshot);
+      sentKeys = [SINGLE_ROW_KEY];
+      body = withBase(conclusionPayloadFromSnapshot(snapshot), bases.conclusion.get(SINGLE_ROW_KEY));
     }
 
     const json = JSON.stringify(body);
     const releaseKeepalive = options.keepalive ? reserveKeepaliveBudget(json) : null;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, SAVE_REQUEST_TIMEOUT_MS);
     let res: Response;
     try {
       res = await apiFetch(`/audits/${auditId}/${SECTION_ENDPOINT[section]}`, {
         method: "PUT",
         body: json,
         keepalive: releaseKeepalive !== null,
+        signal: controller.signal,
       });
     } catch {
-      return { ok: false, error: NETWORK_ERROR_MESSAGE };
+      return {
+        ok: false,
+        transient: true,
+        error: timedOut ? `${SECTION_SAVE_FAILED[section]} The server took too long to answer.` : NETWORK_ERROR_MESSAGE,
+      };
     } finally {
+      clearTimeout(timer);
       releaseKeepalive?.();
     }
-    if (!res.ok) return { ok: false, error: await apiErrorMessage(res, SECTION_SAVE_FAILED[section]) };
+
+    if (res.status === 409 && isConflictSection(section)) {
+      const conflictBody = await res
+        .clone()
+        .json()
+        .catch(() => null);
+      const entries = parseConflicts(conflictBody, CONFLICT_KEY_FIELD[section]);
+      if (entries && entries.length > 0) {
+        const realConflicts = await reloadAfterConflict(section, saved, entries);
+        if (realConflicts === null) {
+          // Retried with backoff: the retry meets the same conflict and reloads again.
+          return {
+            ok: false,
+            transient: true,
+            error: "Someone else changed this section and the latest version could not be loaded.",
+          };
+        }
+        if (realConflicts === 0) {
+          // Only our own earlier write was behind the 409; the bases are refreshed, so the retry succeeds.
+          return { ok: false, transient: true, error: "Saving again with the latest version…" };
+        }
+        const labels = section === "conclusion" ? "Conclusion" : entries.map((entry) => entry.key).join(", ");
+        return {
+          ok: false,
+          conflict: true,
+          error: `Changed by someone else — your version was not saved (${labels}). Choose Overwrite or Discard.`,
+        };
+      }
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        transient: isTransientStatus(res.status),
+        error: await apiErrorMessage(res, SECTION_SAVE_FAILED[section]),
+      };
+    }
+
+    if (isConflictSection(section)) {
+      const responseBody = await res.json().catch(() => null);
+      for (const [key, base] of basesAfterSave(responseBody, CONFLICT_KEY_FIELD[section], sentKeys)) {
+        basesRef.current[section].set(key, base);
+      }
+    }
     return { ok: true };
   };
 
@@ -203,8 +471,17 @@ export default function AuditWorkspacePage() {
     },
     send: sendSection,
     onSaved: () => setLastSavedAt(new Date().toISOString()),
+    hasHeldBackChanges: conflictRows.length > 0,
   });
   const { hasUnsavedChanges, status: autosaveState } = autosave;
+
+  // Feed the live region: explicit messages, plus autosave failures, retries and conflicts.
+  useEffect(() => {
+    if (message) setAnnouncement(message);
+  }, [message]);
+  useEffect(() => {
+    if (autosaveState.status === "error" || autosaveState.status === "retrying") setAnnouncement(autosaveState.detail);
+  }, [autosaveState]);
 
   const loadExports = async () => {
     try {
@@ -264,7 +541,13 @@ export default function AuditWorkspacePage() {
 
     const next = editsFromWorkspace(data);
     const snapshots = snapshotsOf(next);
-    const take = (section: WorkspaceSection) => mode === "replace" || !autosave.isSectionPending(section);
+    // Sections with unresolved conflicts keep the user's edits, like sections with unsaved edits.
+    const hasConflicts = (section: WorkspaceSection) =>
+      isConflictSection(section) && Object.keys(conflictsRef.current[section]).length > 0;
+    const take = (section: WorkspaceSection) =>
+      mode === "replace" || (!autosave.isSectionPending(section) && !hasConflicts(section));
+    const serverBases = basesFromWorkspace(data);
+    if (mode === "replace") setConflicts(NO_CONFLICTS);
 
     setWorkspace(data);
     setStatusEdit(data.audit?.status ?? "draft");
@@ -273,7 +556,9 @@ export default function AuditWorkspacePage() {
     if (take("details")) setDetailEdits(next.detailEdits);
     if (take("conclusion")) setConclusionEdit(next.conclusionEdit);
     for (const section of WORKSPACE_SECTIONS) {
-      if (take(section)) autosave.setBaseline(section, snapshots[section]);
+      if (!take(section)) continue;
+      if (isConflictSection(section)) basesRef.current[section] = serverBases[section];
+      autosave.setBaseline(section, snapshots[section]);
     }
     const defaultOpen: Record<string, boolean> = {};
     for (const group of data.groupedProcesses ?? []) defaultOpen[String(group.processCode)] = true;
@@ -385,7 +670,7 @@ export default function AuditWorkspacePage() {
     if (typeof window !== "undefined") {
       const panel = document.getElementById(`process-${String(processCode).toLowerCase()}`);
       if (!panel) return;
-      panel.scrollIntoView({ behavior: "smooth", block: "start" });
+      panel.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
       // Move keyboard focus to the panel so the next Tab continues inside it.
       panel.focus({ preventScroll: true });
     }
@@ -614,19 +899,21 @@ export default function AuditWorkspacePage() {
   };
 
   const autosaveIndicatorTone =
-    autosaveState.status === "error"
+    autosaveState.status === "error" || conflictRows.length > 0
       ? "border-danger/30 bg-danger/10 text-danger-fg"
       : autosaveState.status === "saving" || hasUnsavedChanges
         ? "border-warning/30 bg-warning/10 text-warning-fg"
         : "border-success/30 bg-success/10 text-success-fg";
   const autosaveIndicatorText =
-    autosaveState.status === "error"
+    autosaveState.status === "error" || autosaveState.status === "retrying"
       ? autosaveState.detail || "Autosave failed."
-      : autosaveState.status === "saving"
-        ? autosaveState.detail || "Saving changes…"
-        : hasUnsavedChanges
-          ? `Unsaved changes — autosaving in ${Number(AUTOSAVE_DELAY_MS / 1000).toFixed(1)}s.`
-          : "All changes saved.";
+      : conflictRows.length > 0
+        ? `${conflictRows.length} change(s) not saved: changed by someone else. Choose Overwrite or Discard.`
+        : autosaveState.status === "saving"
+          ? autosaveState.detail || "Saving changes…"
+          : hasUnsavedChanges
+            ? `Unsaved changes — autosaving in ${Number(AUTOSAVE_DELAY_MS / 1000).toFixed(1)}s.`
+            : "All changes saved.";
   const lastSavedText = lastSavedAt
     ? `Last saved ${formatLocalTimestamp(lastSavedAt)}`
     : "No saved changes yet in this session.";
@@ -639,6 +926,20 @@ export default function AuditWorkspacePage() {
         : isLockedForNonLead
           ? "This audit is completed and read-only for your role."
           : "This audit is read-only for your current role.";
+
+  // One polite live region, mounted from the first render in every state, announces save results,
+  // conflicts and messages to screen readers (the visual boxes below are not live regions).
+  const liveRegion = (
+    <p role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+      {announcement}
+    </p>
+  );
+  const withLiveRegion = (content: React.ReactNode) => (
+    <>
+      {liveRegion}
+      {content}
+    </>
+  );
 
   const backToClients = (
     <div className="flex flex-wrap items-center gap-2 text-sm text-muted">
@@ -655,7 +956,7 @@ export default function AuditWorkspacePage() {
   );
 
   if (loadState === "not_found") {
-    return (
+    return withLiveRegion(
       <PageShell>
         <PageSection
           headingLevel={1}
@@ -668,12 +969,12 @@ export default function AuditWorkspacePage() {
             {auditId ? `No audit with id ${auditId} could be found.` : "The audit link is not valid."}
           </p>
         </PageSection>
-      </PageShell>
+      </PageShell>,
     );
   }
 
   if (loadState === "error") {
-    return (
+    return withLiveRegion(
       <PageShell>
         <PageSection
           headingLevel={1}
@@ -689,12 +990,12 @@ export default function AuditWorkspacePage() {
             <RotateCw className="size-4" /> Retry
           </Button>
         </PageSection>
-      </PageShell>
+      </PageShell>,
     );
   }
 
   if (!workspace) {
-    return (
+    return withLiveRegion(
       <PageShell>
         <PageSection
           headingLevel={1}
@@ -705,7 +1006,7 @@ export default function AuditWorkspacePage() {
           {backToClients}
           <p className="text-sm text-fg-secondary">Loading audit…</p>
         </PageSection>
-      </PageShell>
+      </PageShell>,
     );
   }
 
@@ -735,7 +1036,7 @@ export default function AuditWorkspacePage() {
     { label: "Exports", value: pdfExports.length },
   ];
 
-  return (
+  return withLiveRegion(
     <>
       <PageShell className="pb-44 lg:pb-24">
         <PageSection
@@ -866,10 +1167,7 @@ export default function AuditWorkspacePage() {
                   </Button>
                 </div>
                 {message ? (
-                  <div
-                    role="status"
-                    className="rounded-2xl border border-primary/25 bg-primary/10 px-4 py-3 text-sm text-accent"
-                  >
+                  <div className="rounded-2xl border border-primary/25 bg-primary/10 px-4 py-3 text-sm text-accent">
                     {message}
                   </div>
                 ) : null}
@@ -877,6 +1175,8 @@ export default function AuditWorkspacePage() {
             </Card>
           </div>
         </PageSection>
+
+        <ConflictBanner rows={conflictRows} onResolve={resolveConflict} />
 
         <div
           ref={stickyBarRef}
@@ -916,7 +1216,6 @@ export default function AuditWorkspacePage() {
                     type="button"
                     role="tab"
                     aria-selected={selected}
-                    aria-controls={`workspace-tabpanel-${tab.id}`}
                     tabIndex={selected ? 0 : -1}
                     onClick={() => selectTab(tab.id)}
                     onKeyDown={onTabKeyDown}
@@ -1060,6 +1359,6 @@ export default function AuditWorkspacePage() {
           onJump={scrollToProcess}
         />
       ) : null}
-    </>
+    </>,
   );
 }

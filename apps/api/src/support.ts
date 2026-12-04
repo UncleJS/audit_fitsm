@@ -14,6 +14,7 @@ import { clientAddress } from "./rate-limit";
 import { hasRole, type RoleCode } from "./rbac";
 import { clearSessionCookieHeader, readSessionCookie, sessionCookieHeader } from "./session-cookie";
 import type { AuthPayload, AuthVia } from "./types";
+import { isoToMs, isRealCalendarDate, MAX_AUDIT_YEAR, MIN_AUDIT_YEAR } from "./validation";
 
 export const insertIdOf = (result: unknown): number => {
   if (result && typeof result === "object" && "insertId" in result) {
@@ -33,6 +34,7 @@ export const anonymousSession = {
   auth: null as AuthPayload | null,
   authVia: null as AuthVia | null,
   sessionExp: null as number | null,
+  sessionAuthTime: null as number | null,
 };
 
 export const claimRecord = (payload: unknown): Record<string, unknown> | null => {
@@ -272,6 +274,10 @@ export const canAccessAudit = async (
   const meta = await getAuditMeta(auditId);
   if (!meta) return { allowed: false, orgId: null, status: null };
 
+  // Callers with no role at all in the audit's org see the same "not found" as for a missing audit, so audit
+  // IDs of other clients cannot be probed. Members lacking the required role still get 403.
+  if (!hasOrgRole(auth, meta.orgId, "viewer")) return { allowed: false, orgId: null, status: null };
+
   if (!hasOrgRole(auth, meta.orgId, minimumRole)) {
     return {
       allowed: false,
@@ -313,6 +319,8 @@ export const allowedStatusTransitions = (currentStatus: string): string[] => {
 
 export const unauthorized = { error: "Unauthorized" };
 export const forbidden = { error: "Forbidden" };
+export const notFound = { error: "Not found" };
+export const invalidRequestPayload = { error: "Invalid request payload" };
 
 export const fileTs = (): string =>
   new Date()
@@ -323,12 +331,16 @@ export const fileTs = (): string =>
 export const MAX_LONG_TEXT = 20_000;
 export const MAX_NAME_TEXT = 255;
 export const MAX_ITEMS = 1_000;
+/** users.email is VARCHAR(191). */
+export const MAX_EMAIL = 191;
+export const MAX_ROLE_CODE = 64;
+export const MAX_ROLES_PER_REQUEST = 20;
 
 const longText = z.string().max(MAX_LONG_TEXT);
 const codeText = z.string().trim().min(1).max(MAX_NAME_TEXT);
 
 export const loginSchema = z.object({
-  email: z.string().email().max(MAX_NAME_TEXT),
+  email: z.string().email().max(MAX_EMAIL),
   password: z.string().min(1).max(1024),
 });
 
@@ -336,10 +348,21 @@ export const createClientSchema = z.object({
   name: z.string().trim().min(2).max(191),
 });
 
+/**
+ * A 1-5 goal level as a number or a plain digit string. z.coerce would also turn `[3]`, `true` or `" 3 "` into a
+ * number, so only those two shapes are accepted.
+ */
+const goalLevel = z.preprocess(
+  (value) => (typeof value === "string" && /^\d{1,2}$/.test(value) ? Number(value) : value),
+  z.number().int().min(1).max(5),
+);
+
 export const createAuditSchema = z.object({
   name: z.string().trim().min(2).max(255),
-  auditDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  certGoalLevel: z.coerce.number().int().min(1).max(5).default(3),
+  auditDate: z.string().refine(isRealCalendarDate, {
+    message: `auditDate must be a real calendar date (yyyy-MM-dd, years ${MIN_AUDIT_YEAR}-${MAX_AUDIT_YEAR})`,
+  }),
+  certGoalLevel: goalLevel.default(3),
 });
 
 export const updateStatusSchema = z.object({
@@ -347,17 +370,26 @@ export const updateStatusSchema = z.object({
 });
 
 export const createOrgUserSchema = z.object({
-  email: z.string().email().max(MAX_NAME_TEXT),
+  email: z.string().email().max(MAX_EMAIL),
   password: z.string().min(8).max(1024),
   displayName: z.string().trim().min(2).max(191),
-  roles: z.array(z.string().min(1)).min(1),
+  roles: z.array(z.string().min(1).max(MAX_ROLE_CODE)).min(1).max(MAX_ROLES_PER_REQUEST),
 });
 
 export const updateOrgUserRolesSchema = z.object({
-  roles: z.array(z.string().min(1).max(64)).min(0).max(20),
+  roles: z.array(z.string().min(1).max(MAX_ROLE_CODE)).min(0).max(MAX_ROLES_PER_REQUEST),
 });
 
-const goalLevel = z.coerce.number().int().min(1).max(5);
+/**
+ * Optimistic-concurrency base: the row's `updatedAt` as last read (ISO 8601 with Z or offset). null means "I saw
+ * no row"; omitted means last write wins.
+ */
+const baseUpdatedUTC = z
+  .string()
+  .max(40)
+  .refine((value) => isoToMs(value) !== null, { message: "baseUpdatedUTC must be an ISO 8601 instant" })
+  .nullable()
+  .optional();
 
 export const scopeTargetsSchema = z.object({
   items: z
@@ -378,9 +410,10 @@ export const assessmentsSchema = z.object({
     .array(
       z.object({
         requirementCode: codeText,
-        scoreLabel: z.string().max(MAX_NAME_TEXT),
+        scoreLabel: z.string().max(MAX_NAME_TEXT).optional(),
         commentText: longText.nullable().optional(),
         evidenceText: longText.nullable().optional(),
+        baseUpdatedUTC,
       }),
     )
     .min(1)
@@ -398,6 +431,7 @@ export const auditDetailsSchema = z.object({
         fieldKey: codeText,
         responseText: longText.nullable().optional(),
         noteText: longText.nullable().optional(),
+        baseUpdatedUTC,
       }),
     )
     .min(1)
@@ -406,6 +440,7 @@ export const auditDetailsSchema = z.object({
 
 export const auditConclusionSchema = z.object({
   conclusionText: longText.nullable().optional(),
+  baseUpdatedUTC,
 });
 
 export type { AuthPayload, AuthVia, Queryable, RoleCode, RowDataPacket };

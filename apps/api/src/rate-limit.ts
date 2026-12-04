@@ -180,11 +180,29 @@ setInterval(() => {
 }, 30000).unref?.();
 
 /**
+ * True for any path segment the API could read as a number ("12", "0x1", "1e3", " 1", "%31"), so numeric
+ * variants of one ID share the ":id" bucket. Non-numeric junk segments still get their own per-route bucket;
+ * the per-IP bucket bounds those, and the bucket map is capped (maxBuckets).
+ */
+const isNumericLikeSegment = (segment: string): boolean => {
+  if (segment === "") return false;
+  let decoded = segment;
+  try {
+    decoded = decodeURIComponent(segment);
+  } catch {
+    // keep the raw segment
+  }
+  const trimmed = decoded.trim();
+  // Overflowing numbers ("1e309") are not finite but are still ID-shaped.
+  return trimmed !== "" && (Number.isFinite(Number(trimmed)) || /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(trimmed));
+};
+
+/**
  * Collapses IDs in a path so every audit/org/assessment shares one bucket per route template,
  * e.g. `/audits/12/assessments` becomes `/audits/:id/assessments`.
  */
 export const normalizeRoutePath = (pathname: string): string => {
-  const segments = pathname.split("/").map((segment) => (/^\d+$/.test(segment) ? ":id" : segment));
+  const segments = pathname.split("/").map((segment) => (isNumericLikeSegment(segment) ? ":id" : segment));
   const normalized = segments.join("/").replace(/\/{2,}/g, "/");
   return normalized.length > 1 && normalized.endsWith("/") ? normalized.slice(0, -1) : normalized || "/";
 };

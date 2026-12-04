@@ -9,6 +9,8 @@ ContainerName=audit-fitsm-dev
 Pod=audit-fitsm-pod.pod
 Image=audit-fitsm-dev.build
 Label=io.audit-fitsm.project=audit-fitsm
+NoNewPrivileges=true
+DropCapability=ALL
 WorkingDir=/workspace
 Environment=TZ=UTC
 Environment=DB_HOST=127.0.0.1

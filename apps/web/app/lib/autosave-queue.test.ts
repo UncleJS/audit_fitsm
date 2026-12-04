@@ -2,7 +2,30 @@
 // Copyright (C) 2026 UncleJS
 
 import { describe, expect, it } from "bun:test";
-import { changedAssessmentItems, editsFromWorkspace, snapshotsOf } from "./audit-snapshots";
+import {
+  type AssessmentEdit,
+  assessmentRowJson,
+  changedAssessmentItems,
+  changedDetailItems,
+  editsFromWorkspace,
+  rowsByKey,
+  snapshotsOf,
+} from "./audit-snapshots";
+import {
+  AUTOSAVE_MAX_WAIT_MS,
+  basesAfterSave,
+  basesFromWorkspace,
+  debounceDelayMs,
+  isTransientStatus,
+  mergeAfterConflict,
+  parseConflicts,
+  RETRY_MAX_MS,
+  retryDelayMs,
+  SINGLE_ROW_KEY,
+  toIsoInstant,
+  withBase,
+  withServerValues,
+} from "./autosave-conflicts";
 import { AutosaveQueue, type SaveOutcome } from "./autosave-queue";
 
 const deferred = () => {
@@ -138,5 +161,187 @@ describe("audit snapshots", () => {
     const current = snapshotsOf(edits).assessments;
     expect(changedAssessmentItems(current, saved).map((item) => item.requirementCode)).toEqual(["PR2.1", "PR2.2"]);
     expect(changedAssessmentItems(saved, saved)).toEqual([]);
+  });
+});
+
+describe("AutosaveQueue revisions", () => {
+  it("changes only when the baseline is replaced or a save finishes", async () => {
+    const { queue, state, pending } = setup();
+    const start = queue.revision("text");
+    state.value = "b";
+    expect(queue.revision("text")).toBe(start);
+    const saving = queue.save("text");
+    await tick();
+    expect(queue.revision("text")).toBe(start);
+    pending[0].resolve({ ok: true });
+    await saving;
+    expect(queue.revision("text")).toBe(start + 1);
+    queue.setBaseline("text", "c");
+    expect(queue.revision("text")).toBe(start + 2);
+  });
+
+  it("does not bump on a no-op save", async () => {
+    const { queue } = setup();
+    const start = queue.revision("text");
+    expect(await queue.save("text")).toEqual({ ok: true, skipped: true });
+    expect(queue.revision("text")).toBe(start);
+  });
+
+  it("passes transient and conflict flags through on failure", async () => {
+    const { queue, state, pending } = setup();
+    state.value = "b";
+    const saving = queue.save("text");
+    await tick();
+    pending[0].resolve({ ok: false, transient: true, error: "down" });
+    expect(await saving).toEqual({ ok: false, transient: true, error: "down" });
+    expect(queue.isDirty("text")).toBe(true);
+  });
+});
+
+describe("retry and debounce timing", () => {
+  it("backs off exponentially with bounded jitter", () => {
+    expect(retryDelayMs(0, () => 0.5)).toBe(1000);
+    expect(retryDelayMs(1, () => 0.5)).toBe(2000);
+    expect(retryDelayMs(2, () => 0)).toBe(3200);
+    expect(retryDelayMs(2, () => 1)).toBe(4800);
+    expect(retryDelayMs(20, () => 1)).toBe(RETRY_MAX_MS);
+    expect(retryDelayMs(-3, () => 0.5)).toBe(1000);
+  });
+
+  it("retries only 5xx statuses", () => {
+    expect(isTransientStatus(500)).toBe(true);
+    expect(isTransientStatus(503)).toBe(true);
+    expect(isTransientStatus(409)).toBe(false);
+    expect(isTransientStatus(400)).toBe(false);
+    expect(isTransientStatus(200)).toBe(false);
+  });
+
+  it("debounces but never waits past the max wait", () => {
+    expect(AUTOSAVE_MAX_WAIT_MS).toBeLessThanOrEqual(5000);
+    expect(debounceDelayMs(1000, 1000, 1200, 5000)).toBe(1200);
+    expect(debounceDelayMs(5000, 1000, 1200, 5000)).toBe(1000);
+    expect(debounceDelayMs(9000, 1000, 1200, 5000)).toBe(0);
+  });
+});
+
+describe("concurrency helpers", () => {
+  it("normalizes server timestamps to ISO instants", () => {
+    expect(toIsoInstant("2026-12-04 10:11:12")).toBe("2026-12-04T10:11:12.000Z");
+    expect(toIsoInstant("2026-12-04T10:11:12Z")).toBe("2026-12-04T10:11:12.000Z");
+    expect(toIsoInstant("2026-02-30 10:11:12")).toBeNull();
+    expect(toIsoInstant("")).toBeNull();
+    expect(toIsoInstant(null)).toBeNull();
+  });
+
+  it("reads row conflicts and ignores other 409 bodies", () => {
+    expect(parseConflicts({ error: "Audit is locked" }, "requirementCode")).toBeNull();
+    expect(parseConflicts(null, "fieldKey")).toBeNull();
+    expect(
+      parseConflicts(
+        { conflicts: [{ requirementCode: "PR2.1", currentUpdatedUTC: "2026-12-04 10:00:00" }, { bogus: 1 }, null] },
+        "requirementCode",
+      ),
+    ).toEqual([{ key: "PR2.1", currentUpdatedUTC: "2026-12-04T10:00:00.000Z" }]);
+    expect(parseConflicts({ conflicts: [{ currentUpdatedUTC: null }] }, null)).toEqual([
+      { key: SINGLE_ROW_KEY, currentUpdatedUTC: null },
+    ]);
+  });
+
+  it("takes returned stamps after a save and omits bases it cannot confirm", () => {
+    const bases = basesAfterSave(
+      {
+        items: [
+          { fieldKey: "a", updatedAt: "2026-12-04T10:00:00Z" },
+          { fieldKey: "zzz", updatedAt: "2026-12-04T10:00:00Z" },
+        ],
+      },
+      "fieldKey",
+      ["a", "b"],
+    );
+    expect([...bases.entries()]).toEqual([
+      ["a", "2026-12-04T10:00:00.000Z"],
+      ["b", undefined],
+    ]);
+    expect(basesAfterSave({ ok: true }, null, [SINGLE_ROW_KEY]).get(SINGLE_ROW_KEY)).toBeUndefined();
+    expect(basesAfterSave({ updatedAt: "2026-12-04 10:00:00" }, null, [SINGLE_ROW_KEY]).get(SINGLE_ROW_KEY)).toBe(
+      "2026-12-04T10:00:00.000Z",
+    );
+  });
+
+  it("adds the base only when known", () => {
+    expect(withBase({ fieldKey: "a" }, undefined)).toEqual({ fieldKey: "a" });
+    expect(withBase({ fieldKey: "a" }, null)).toEqual({ fieldKey: "a", baseUpdatedUTC: null });
+    expect(withBase({ fieldKey: "a" }, "2026-12-04T10:00:00.000Z")).toEqual({
+      fieldKey: "a",
+      baseUpdatedUTC: "2026-12-04T10:00:00.000Z",
+    });
+  });
+
+  it("reads bases from the workspace response", () => {
+    const bases = basesFromWorkspace({
+      groupedProcesses: [
+        {
+          requirements: [
+            { requirementCode: "PR2.1", updated_UTC: "2026-12-04 10:00:00" },
+            { requirementCode: "PR2.2" },
+          ],
+        },
+      ],
+      details: [{ field_key: "scope", updated_UTC: "2026-12-04 09:00:00" }, { field_key: "notes" }],
+      conclusion: null,
+    });
+    expect(bases.assessments.get("PR2.1")).toBe("2026-12-04T10:00:00.000Z");
+    expect(bases.assessments.has("PR2.2")).toBe(true);
+    expect(bases.assessments.get("PR2.2")).toBeUndefined();
+    expect(bases.details.get("scope")).toBe("2026-12-04T09:00:00.000Z");
+    expect(bases.details.get("notes")).toBeNull();
+    expect(bases.conclusion.get(SINGLE_ROW_KEY)).toBeNull();
+  });
+
+  const row = (requirementCode: string, commentText: string): AssessmentEdit => ({
+    requirementCode,
+    scoreLabel: "1",
+    commentText,
+    evidenceText: "",
+  });
+  const keyOf = (r: AssessmentEdit) => r.requirementCode;
+
+  it("merges a conflict reload row by row", () => {
+    const savedRows = rowsByKey(
+      JSON.stringify(
+        [row("A", "saved"), row("B", "saved"), row("C", "saved")].map((r) => JSON.parse(assessmentRowJson(r))),
+      ),
+      "requirementCode",
+    );
+    const merged = mergeAfterConflict({
+      local: { 1: row("A", "mine"), 2: row("B", "saved"), 3: row("C", "edited") },
+      server: { 1: row("A", "theirs"), 2: row("B", "theirs"), 3: row("C", "theirs"), 4: row("D", "new") },
+      savedRows,
+      keyOf,
+      rowJson: assessmentRowJson,
+      conflicted: new Set(["A"]),
+    });
+    expect(merged[1].commentText).toBe("mine"); // conflicted: kept for the user to decide
+    expect(merged[2].commentText).toBe("theirs"); // untouched: takes the server value
+    expect(merged[3].commentText).toBe("edited"); // unsaved local edit: kept
+    expect(merged[4].commentText).toBe("new"); // new server row
+  });
+
+  it("substitutes server values for held-back rows", () => {
+    const rows = { 1: row("A", "mine"), 2: row("B", "mine") };
+    expect(withServerValues(rows, {}, keyOf)).toBe(rows);
+    const result = withServerValues(rows, { A: row("A", "theirs") }, keyOf);
+    expect(result[1].commentText).toBe("theirs");
+    expect(result[2].commentText).toBe("mine");
+  });
+
+  it("diffs changed detail items only", () => {
+    const saved = JSON.stringify([{ fieldKey: "a", responseText: "x", noteText: "" }]);
+    const current = JSON.stringify([
+      { fieldKey: "a", responseText: "x", noteText: "" },
+      { fieldKey: "b", responseText: "y", noteText: "" },
+    ]);
+    expect(changedDetailItems(current, saved).map((item) => item.fieldKey)).toEqual(["b"]);
+    expect(changedDetailItems(saved, saved)).toEqual([]);
   });
 });

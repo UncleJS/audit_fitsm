@@ -93,6 +93,7 @@ export default function ProcessPanel({
   const processCode = String(group.processCode);
   const isOpen = processUi.openProcessByCode[processCode] !== false;
   const density = processUi.panelDensityByProcess[processCode] ?? "comfortable";
+  const requirementsId = `process-requirements-${processCode.toLowerCase()}`;
   const isCompact = density === "compact";
   const reqTextareaRows = isCompact ? 3 : 4;
   const { scored: scoredCount, total: requirementCount } = scoredCountOf(group.requirements, assessmentState.edits);
@@ -134,6 +135,7 @@ export default function ProcessPanel({
               size="sm"
               variant="secondary"
               active={density === "comfortable"}
+              aria-label={`Comfortable rows for ${processCode}`}
               onClick={() => actions.updatePanelDensity(processCode, "comfortable")}
             >
               Comfortable
@@ -142,6 +144,7 @@ export default function ProcessPanel({
               size="sm"
               variant="secondary"
               active={density === "compact"}
+              aria-label={`Compact rows for ${processCode}`}
               onClick={() => actions.updatePanelDensity(processCode, "compact")}
             >
               Compact
@@ -149,6 +152,9 @@ export default function ProcessPanel({
             <Button
               size="sm"
               variant="ghost"
+              aria-expanded={isOpen}
+              aria-controls={isOpen ? requirementsId : undefined}
+              aria-label={`${isOpen ? "Collapse" : "Expand"} requirements for ${processCode}`}
               onClick={() => processUi.setOpenProcessByCode((prev) => ({ ...prev, [processCode]: !isOpen }))}
             >
               {isOpen ? "Collapse" : "Expand"}
@@ -161,6 +167,7 @@ export default function ProcessPanel({
             <label className="grid gap-2 text-sm font-medium text-fg-secondary">
               <span>Scope</span>
               <select
+                aria-label={`Scope for ${processCode}`}
                 value={scopeEdit.scopeCode}
                 disabled={!permissions.canManageScopeTargets}
                 onChange={(event) =>
@@ -181,6 +188,7 @@ export default function ProcessPanel({
             <label className="grid gap-2 text-sm font-medium text-fg-secondary">
               <span>Cert goal</span>
               <select
+                aria-label={`Cert goal for ${processCode}`}
                 value={scopeEdit.certGoalLevel}
                 disabled={!permissions.canManageScopeTargets}
                 onChange={(event) =>
@@ -201,6 +209,7 @@ export default function ProcessPanel({
             <label className="grid gap-2 text-sm font-medium text-fg-secondary">
               <span>Custom goal</span>
               <select
+                aria-label={`Custom goal for ${processCode}`}
                 value={scopeEdit.customGoalLevel}
                 disabled={!permissions.canManageScopeTargets}
                 onChange={(event) =>
@@ -223,7 +232,7 @@ export default function ProcessPanel({
         </div>
 
         {isOpen ? (
-          <div className="space-y-2 px-5 pb-5">
+          <div id={requirementsId} className="space-y-2 px-5 pb-5">
             <p className="text-xs uppercase tracking-[0.16em] text-muted lg:hidden">
               Swipe horizontally for full requirement columns
             </p>
@@ -322,6 +331,9 @@ export default function ProcessPanel({
                               size="sm"
                               variant="secondary"
                               className="w-full"
+                              aria-expanded={isHistoryOpen}
+                              aria-controls={isHistoryOpen ? `history-${assessmentKey}` : undefined}
+                              aria-label={`${isHistoryOpen ? "Hide" : "Open"} notes and history for ${req.requirementCode}`}
                               onClick={() => actions.toggleAssessmentHistory(req.assessmentId)}
                             >
                               {isHistoryOpen ? "Hide" : "Open"}
@@ -329,7 +341,7 @@ export default function ProcessPanel({
                           </td>
                         </tr>
                         {isHistoryOpen ? (
-                          <tr>
+                          <tr id={`history-${assessmentKey}`}>
                             <td colSpan={5} className="bg-surface/85 px-4 py-4">
                               <div className="grid gap-4 lg:grid-cols-2">
                                 <div className="rounded-2xl border border-border bg-surface/55 p-4">
@@ -351,6 +363,7 @@ export default function ProcessPanel({
                                   <div className="mt-3">
                                     <Button
                                       size="sm"
+                                      aria-label={`Add note for ${req.requirementCode}`}
                                       onClick={() => actions.addAssessmentNote(req.assessmentId)}
                                       disabled={!permissions.canEdit}
                                     >

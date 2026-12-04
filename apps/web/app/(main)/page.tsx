@@ -16,7 +16,13 @@ import PageShell from "../components/layout/page-shell";
 import { Button } from "../components/ui/button";
 import { apiBaseUrl, apiErrorMessage, apiFetch, downloadFile, isAbortError, NETWORK_ERROR_MESSAGE } from "../lib/api";
 import { localDateString } from "../lib/date-format";
-import { aggregateTrendsByAudit, latestTrends, type TrendRow, trendSparkline } from "../lib/trends";
+import {
+  aggregateTrendsByAudit,
+  latestTrends,
+  type TrendRow,
+  trendSparkline,
+  trendSparklineLabel,
+} from "../lib/trends";
 
 type ClientRow = { id: number; name: string };
 type AuditRow = {
@@ -193,6 +199,7 @@ export default function HomePage() {
 
   const trendByAudit = aggregateTrendsByAudit(trendRows, audits);
   const trendLine = trendSparkline(trendByAudit);
+  const trendLineLabel = trendSparklineLabel(trendByAudit);
   const trendLatest = latestTrends(trendByAudit);
   const draftCount = audits.filter((audit) => audit.status === "draft").length;
   const inProgressCount = audits.filter((audit) => audit.status === "in_progress").length;
@@ -332,14 +339,14 @@ export default function HomePage() {
           </Link>
         </div>
 
-        {message ? (
-          <div
-            role="status"
-            className="rounded-2xl border border-primary/25 bg-primary/10 px-4 py-3 text-sm text-accent"
-          >
-            {message}
-          </div>
-        ) : null}
+        {/* Mounted from the first render so screen readers announce each new message. */}
+        <div role="status" aria-live="polite">
+          {message ? (
+            <div className="rounded-2xl border border-primary/25 bg-primary/10 px-4 py-3 text-sm text-accent">
+              {message}
+            </div>
+          ) : null}
+        </div>
 
         {clientDataError ? (
           <div
@@ -375,7 +382,7 @@ export default function HomePage() {
         }}
       />
 
-      <TrendViewSection trendSparkline={trendLine} trendLatest={trendLatest} />
+      <TrendViewSection trendSparkline={trendLine} trendSparklineLabel={trendLineLabel} trendLatest={trendLatest} />
     </PageShell>
   );
 }

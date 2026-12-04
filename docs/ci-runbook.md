@@ -76,8 +76,8 @@ Each entry lists the symptom, typical causes and the fix.
 ### Date-input policy failure
 
 - Symptom: `scripts/check-ui-date-inputs.sh` fails.
-- Cause: a raw `type="date"` input outside the wrapper component.
-- Fix: use `apps/web/app/components/date-only-input.tsx`, then re-run the script.
+- Cause: a native date/time input (`type="date"`, `time`, `datetime-local`, `month`, `week`) or a `showPicker()` call anywhere in `apps/web/app`.
+- Fix: use `apps/web/app/components/date-only-input.tsx` (text field plus custom calendar), then re-run the script.
 
 [↑ Back to TOC](#table-of-contents)
 

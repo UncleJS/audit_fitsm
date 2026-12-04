@@ -137,6 +137,7 @@ export default function UsersTab({
                   id="new-user-password"
                   aria-label="Temporary password"
                   type="password"
+                  autoComplete="new-password"
                   placeholder="Temporary password"
                   value={createUserForm.password}
                   onChange={(event) => createUserForm.setPassword(event.target.value)}
@@ -224,6 +225,7 @@ export default function UsersTab({
                                   <input
                                     type="checkbox"
                                     className="size-4 w-4 accent-primary"
+                                    aria-label={`${decodeHtmlEntities(role.code)} for ${decodeHtmlEntities(user.email)}`}
                                     checked={editRoles.includes(role.code)}
                                     onChange={() =>
                                       userTable.setRoleEditsByUserId((prev) => ({
@@ -242,6 +244,7 @@ export default function UsersTab({
                               <Button
                                 size="sm"
                                 variant="secondary"
+                                aria-label={`${saving ? "Saving roles" : "Save roles"} for ${decodeHtmlEntities(user.email)}`}
                                 onClick={() => userTable.saveUserRoles(user.id)}
                                 disabled={saving}
                               >
@@ -250,6 +253,7 @@ export default function UsersTab({
                               <Button
                                 size="sm"
                                 variant="danger"
+                                aria-label={`Archive ${decodeHtmlEntities(user.email)} in client`}
                                 onClick={() => userTable.archiveUserInClient(user.id)}
                                 disabled={saving || !user.has_active_org_roles}
                               >

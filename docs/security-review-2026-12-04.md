@@ -1,0 +1,186 @@
+# Security and Adversarial Review: 2026-12-04
+
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](../LICENSE) [![CI](https://github.com/UncleJS/audit_fitsm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/UncleJS/audit_fitsm/actions/workflows/ci.yml) [![Tests: fast-check](https://img.shields.io/badge/property_tests-fast--check-informational)](integration-testing.md#property-tests) [![Podman: rootless](https://img.shields.io/badge/Podman-rootless-892CA0?logo=podman)](https://podman.io)
+
+This review covered the API (`apps/api`), the web UI (`apps/web`) and the container setup (`quadlet/`, `scripts/`). It used a hostile-tester approach: it first wrote tests that fail, then fixed the code, then ran every suite again inside the pod. Web UI changes were checked against the modern-web-guidance guides for security, accessibility, forms, dark mode, motion and tabs.
+
+## Table of Contents
+
+- [Summary](#summary)
+- [Scope and inputs](#scope-and-inputs)
+- [Method](#method)
+- [Results before and after](#results-before-and-after)
+- [Findings fixed](#findings-fixed)
+  - [High](#high)
+  - [Medium](#medium)
+  - [Low](#low)
+- [Failures found during verification](#failures-found-during-verification)
+- [Remaining risks](#remaining-risks)
+- [Categories skipped](#categories-skipped)
+- [Recommended tools](#recommended-tools)
+
+## Summary
+
+- The review found about 40 issues and fixed every critical, high and medium one. Five were high: an open redirect, an org-admin account takeover, a stored page crash, partial updates wiping data, and unknown values silently reset.
+- The adversarial suite went from 261 / 96 / 2 to 357 / 0 / 2 (pass / fail / skip).
+- The property tests went from 12 pass / 15 fail to all passing.
+- The fixed issues are listed below, by severity. Some lower-severity risks are not fixed; they are ranked in [Remaining risks](#remaining-risks).
+
+[↑ Back to TOC](#table-of-contents)
+
+## Scope and inputs
+
+| Area | Inputs reviewed |
+|------|-----------------|
+| API | Path IDs, JSON bodies (assessments, details, conclusion, scope, users, roles, audits), the session cookie and JWT claims, the CSRF header, `Content-Length` and `Transfer-Encoding`, client IP (rate limits), DB state, clock (session lifetime) |
+| Web | `?next=` redirect target, HTML entities in names from the API, date text inputs, autosave timing and concurrent edits, keepalive responses, theme from `localStorage` |
+| Infra | Quadlet units (capabilities, published ports, volumes), lifecycle and test scripts, env forwarding into containers |
+
+[↑ Back to TOC](#table-of-contents)
+
+## Method
+
+```mermaid
+flowchart LR
+  R[Read-only review<br/>API · web · infra] --> T[Tests that fail first<br/>adversarial suite A,B,D,E,F<br/>fast-check properties C]
+  T --> B[Baseline run in pod]
+  B --> F[Fixes on development]
+  F --> V[Rebuild + rerun all suites<br/>lint · typecheck · unit · integration<br/>adversarial · readiness · checks]
+  V --> CR[Independent code review]
+  CR --> F
+  V --> D[Docs + this report]
+```
+
+- `scripts/adversarial-test.sh` runs the black-box suite (`apps/api/scripts/adversarial-suite.ts`) inside the dev container. It seeds two clients, each with every role and one unassigned user.
+- Category C runs as fast-check property tests (`*.property.test.ts`) as part of `bun run test:unit`. See [integration-testing.md](integration-testing.md#property-tests).
+- No test was weakened to make it pass. One test was isolated on its own connection; see [Failures found during verification](#failures-found-during-verification).
+
+[↑ Back to TOC](#table-of-contents)
+
+## Results before and after
+
+| Suite | Before fixes | After fixes |
+|-------|--------------|-------------|
+| Adversarial A: hostile values | 45 / 23 / 0 | 68 / 0 / 0 |
+| Adversarial B: role × status × endpoint | 76 / 18 / 0 | 94 / 0 / 0 |
+| Adversarial D: state and concurrency | 6 / 8 / 0 | 14 / 0 / 0 |
+| Adversarial E: authentication and authorization | 132 / 43 / 2 | 175 / 0 / 2 |
+| Adversarial F: resource abuse | 2 / 4 / 0 | 6 / 0 / 0 |
+| Property tests (C) | 12 pass / 15 fail | all pass (included in unit) |
+| Unit tests (`test:unit`) | n/a | 199 pass / 0 fail (27 files) |
+| Lint, typecheck, integration, readiness (strict), date-input check, secret check | n/a | all pass |
+
+All counts are pass / fail / skip.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Findings fixed
+
+### High
+
+| # | Finding | Root cause | Fix |
+|---|---------|------------|-----|
+| H1 | Open redirect after login (`/.//evil.com`, `/%2e//evil.com`) | `safeNextPath` checked the raw string but returned the URL-normalized one, which could be `//evil.com` | `apps/web/app/lib/redirect.ts` now validates the normalized output against the site origin and collapses leading slashes. It compares login/logout paths case-insensitively and ignores a trailing slash, which also fixes a `/login/` redirect loop. |
+| H2 | An org admin could take over users from other orgs | PUT roles accepted any user ID with no membership in the org, and the 404/409/403 responses revealed which IDs exist | `apps/api/src/memberships.ts`: the target must be a member, under a row lock; otherwise the response is 404 |
+| H3 | One stored name could crash every page | `String.fromCodePoint` threw on `&#x110000;` | `decodeHtmlEntities` decodes only Unicode scalar values from U+0001 to U+10FFFF, and never throws |
+| H4 | Partial updates wiped data | An omitted field was written as NULL | Omitted means keep, `null` means clear, for assessments, details and conclusion |
+| H5 | Unknown values were reset silently | An unknown `scoreLabel` became "Select …", unknown codes were skipped, and the response still counted them | 400 with an `{unknown: {...}}` list; the response reports true counts |
+
+[↑ Back to TOC](#table-of-contents)
+
+### Medium
+
+| # | Finding | Fix |
+|---|---------|-----|
+| M1 | Concurrent autosaves: the last write won | Optional `baseUpdatedUTC` per item and on the conclusion. A stale base gets 409 `{conflicts:[{key,currentUpdatedUTC}]}` and nothing is written. The client merges untouched rows and shows Overwrite/Discard for real conflicts. |
+| M2 | Bad path IDs (`NaN`, `1e309`, `0x1`) gave a 500 | A global `onBeforeHandle` returns 400 (`validation.ts`) |
+| M3 | No request body cap (Bun default of about 128 MB) | `MAX_REQUEST_BODY_BYTES` (5 MiB): 413 from `Content-Length` or while streaming, with `Connection: close` |
+| M4 | Weak input validation | `auditDate` must be a real calendar date (1900–2999); `roles` max 20; email max 191; goal levels accept only a number or a digit string |
+| M5 | Missing headers | The web app gets a nonce CSP with `'strict-dynamic'`, `frame-ancestors 'none'`, nosniff and no `X-Powered-By`. API headers now apply to early returns too (429, 403, OPTIONS, 413), along with `no-store`, CORP and COOP, and `Clear-Site-Data` on logout. |
+| M6 | Sessions could be refreshed forever | `authTime` claim plus `SESSION_MAX_AGE_SEC` (12 h); `/me` returns `sessionMaxExpiresAt`, which the UI shows |
+| M7 | Logout ignored a failed POST | The page checks `res.ok` and shows the error |
+| M8 | Existence oracles | Non-members get 404 on audit routes; one generic 409 on user create, with the check done `FOR UPDATE` inside the transaction; archived orgs refuse new audits |
+| M9 | PDF export abuse | Per-user limit (`PDF_EXPORT_LIMIT` per `PDF_EXPORT_WINDOW_SEC`) and pruning to `PDF_EXPORT_KEEP` |
+| M10 | Date helpers rolled over invalid dates (`2026-02-30` became March) | Strict parse/format round-trip; `date-only-input` blocks submit through `setCustomValidity` |
+| M11 | Autosave and keepalive | Backoff with a "retrying" status, a max-wait debounce, a 20 s abort, keepalive seeded from `/me`, backoff on errors |
+| M12 | Accessibility | Live status regions, skip link, `aria-pressed`/`aria-expanded`, labels that name the process or user, reduced motion, sparkline `role="img"`, 3:1 border contrast, `color-scheme` |
+| M13 | First conclusion write had no conflict check (from code review) | The client sends base `null` when no row is stored |
+| M14 | A save that committed but timed out on the client came back as a false conflict (from code review) | A 409 whose stored row equals what this tab sent takes the new base and retries silently |
+
+[↑ Back to TOC](#table-of-contents)
+
+### Low
+
+Fixed:
+- SPDX headers on `rbac.ts`, `index.ts` and `paths.ts`.
+- `autoComplete="new-password"` on the temporary-password field.
+- `sessionStorage` wrapped in a try/catch.
+- An explicit message variant instead of matching "error" as a substring.
+- `NoNewPrivileges=true` and `DropCapability=ALL` on the dev and db units. The db unit adds back only `CHOWN SETUID SETGID DAC_OVERRIDE FOWNER`.
+- A `Transfer-Encoding` body is capped even when it also has a `Content-Length`.
+- `&#0;` is no longer decoded to NUL.
+- The session-ended banner re-renders when the session ends.
+- The rate-limit comment is corrected.
+- `health-readiness.sh`, `integration-test.sh` and `adversarial-test.sh` forward the test credentials. `TEST_API_URL` is accepted as an alias.
+- An app-wide `not-found.tsx`.
+- The audit date field no longer hides a native `type="date"` picker. It now opens a custom calendar popover with a `yyyy-MM` heading, and `check-ui-date-inputs.sh` allows no exceptions.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Failures found during verification
+
+| Failure | Root cause | Resolution |
+|---------|------------|------------|
+| `normalizeRoutePath("/audits/12abc")` became `:id` | The first version of the numeric-segment check was too broad | A strict numeric regex |
+| `certGoalLevel: [3]` was accepted | `z.coerce.number()` turns arrays into numbers | `z.preprocess` that accepts only a number or a digit string |
+| A fresh `baseUpdatedUTC` got a 400 on details and conclusion | The test sent the raw DB column (`updated_UTC`) instead of the API's `updatedAt` | The test now uses the contract field |
+| "10k-level nested JSON" timed out after 15 s | Not a parser problem: nesting is rejected in 2–6 ms. The previous test's early 413 left a half-uploaded 6 MB body on a keep-alive connection, and Bun's `fetch` reused it. Other clients were unaffected. | The API sends `Connection: close` with a 413; the 6 MB test uses its own connection |
+| `health-readiness.sh strict` failed to log in | The credentials were not forwarded into `podman exec` | Env forwarding, plus `--help` and SPDX |
+
+[↑ Back to TOC](#table-of-contents)
+
+## Remaining risks
+
+Ranked from most to least severe. None is critical or high.
+
+| Severity | Risk | Recommendation |
+|----------|------|----------------|
+| Medium | The per-email login lockout can lock a known user out (lockout DoS) | Keep the per-IP limit primary. Add a CAPTCHA or a delay after N failures instead of a hard lock, or notify the user |
+| Medium | Rate-limit and PDF buckets are in memory: they reset on restart and are not shared between instances | Move them to MariaDB or Redis before scaling beyond one API instance |
+| Medium | Behind a reverse proxy, CSP `connect-src` comes from the Host header | Set `NEXT_PUBLIC_API_URL` in every proxied deployment (documented in the security model) |
+| Low | IPv6 clients can rotate through a /64 to get around per-IP limits | Key IPv6 limits on the /64 prefix |
+| Low | The session cookie has no `Secure` flag on the loopback runtime | Turn on `Secure` whenever it is served over HTTPS (behind TLS) |
+| Low | `style-src 'unsafe-inline'` | Move inline styles to classes or nonce them, then drop it |
+| Low | The concurrency check compares stamps at millisecond precision, so two commits in the same millisecond look equal | An integer `version` column per row |
+| Low | User create can deadlock on gap locks under concurrent creates, which gives a 500 after the retries | INSERT and map a duplicate-key error to the generic 409 |
+| Low | Junk path segments still create their own per-route rate-limit buckets (bounded by the per-IP limit and `maxBuckets`) | Key on Elysia's matched route template |
+| Low | A large assessments PUT holds the audit row lock for about 3 queries per item | Batch reads and writes |
+| Low | A failed PDF export still counts against the limit | Deliberate: a failing renderer should not be hammered |
+| Low | Images are pinned by tag, not by digest; `audit-fitsm-phpmyadmin.container` lacks `NoNewPrivileges`/`DropCapability` | Pin digests; harden the phpMyAdmin unit if the image allows |
+| Low | No CSV BOM (Excel may misread UTF-8); no list virtualization in the workspace; footer has no AGPL §13 source link | Add a BOM option, virtualize long lists, and link the source in the footer |
+| Info | `install.sh --start` does not run migrations, so `/ready` returns 503 until `migrate.sh` runs | Documented in the README |
+| Info | `force-dynamic` layout (needed for the CSP nonce) turns off static rendering | Acceptable for an authenticated app |
+
+[↑ Back to TOC](#table-of-contents)
+
+## Categories skipped
+
+- **E, deactivated or archived account:** skipped (2 tests). The API has no endpoint to deactivate a user or archive an org, so the state cannot be reached through the API. Revocation through `token_version` is covered.
+- **F, dependency failure:** there is no fault-injection harness for a slow or failing MariaDB. Readiness returns 503 when the DB is down; Toxiproxy is recommended below.
+- **A, files:** no file upload endpoints exist. Export file paths are covered by `paths.property.test.ts`.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Recommended tools
+
+- **Schemathesis** against `apps/api/openapi/openapi.json`, for schema-driven API fuzzing.
+- **OWASP ZAP** baseline scan against the web app and the API, with ASVS L2 as the checklist.
+- **Stryker** mutation testing on `redirect.ts`, `date-format.ts`, `text-format.ts`, `csv.ts` and `validation.ts`, to prove the tests would catch a removed check.
+- **k6** for load on the autosave PUTs and PDF export, with lock-wait monitoring.
+- **Toxiproxy** between the API and MariaDB, for latency and disconnect tests.
+
+[↑ Back to TOC](#table-of-contents)
+
+---
+
+© 2026 UncleJS — Licensed under [AGPL-3.0-or-later](https://www.gnu.org/licenses/agpl-3.0.txt)

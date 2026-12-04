@@ -16,7 +16,7 @@
   --surface-2: #111d33;
   --surface-3: #1b2a44;
   --border: #1f2d45;
-  --border-strong: #3a4d6b;
+  --border-strong: #64789a; /* >= 3.2:1 on bg, canvas, surface, surface-2, surface-3 (WCAG 1.4.11) */
   --text: #f1f5f9;
   --text-secondary: #cbd5e1;
   --text-muted: #a3b1c6;
@@ -45,7 +45,7 @@
   --surface-2: #f1f5f9;
   --surface-3: #e2e8f0;
   --border: #cbd5e1;
-  --border-strong: #94a3b8;
+  --border-strong: #76859b; /* >= 3.0:1 on bg, canvas, surface, surface-2, surface-3 (WCAG 1.4.11) */
   --text: #0f172a;
   --text-secondary: #334155;
   --text-muted: #475569;
@@ -251,4 +251,71 @@
   .score-select option::checkmark {
     display: none;
   }
+}
+
+/* Skip link: first focusable element on every page; visible only while focused. */
+.skip-link {
+  position: absolute;
+  left: 1rem;
+  top: -100%;
+  z-index: 100;
+  padding: 0.5rem 1rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  top: 1rem;
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+main:focus {
+  outline: none;
+}
+
+/* Date picker calendar: a popover="auto" in the top layer, so the sheet's scroll area cannot clip it.
+   Browsers with anchor positioning tether it below its calendar button (implicit anchor from
+   popovertarget) and flip it at viewport edges. Others keep the UA default: centred in the viewport.
+   inset/margin are only reset inside @supports, or unsupported browsers would strand it at (0, 0). */
+.date-picker-popover {
+  max-width: calc(100vw - 1rem);
+}
+
+@supports (position-area: block-end) {
+  .date-picker-popover {
+    inset: auto;
+    margin: 0.25rem 0;
+    position-area: block-end span-inline-start;
+    position-try-fallbacks:
+      flip-block,
+      flip-inline,
+      flip-block flip-inline;
+  }
+}
+
+/* Reduced motion: drop movement (smooth scrolling, slides, spins, transforms) but keep
+   short colour/opacity transitions, which do not trigger vestibular symptoms. */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  /* !important is needed here: the override must beat component and utility classes. */
+  /* biome-ignore-start lint/complexity/noImportantStyles: reduced-motion override must win */
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-property:
+      color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, opacity !important;
+  }
+  /* biome-ignore-end lint/complexity/noImportantStyles: reduced-motion override must win */
 }

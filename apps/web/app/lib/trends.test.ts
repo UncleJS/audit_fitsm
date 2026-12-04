@@ -2,7 +2,14 @@
 // Copyright (C) 2026 UncleJS
 
 import { describe, expect, it } from "bun:test";
-import { aggregateTrendsByAudit, latestTrends, sparkline, type TrendRow, trendSparkline } from "./trends";
+import {
+  aggregateTrendsByAudit,
+  latestTrends,
+  sparkline,
+  type TrendRow,
+  trendSparkline,
+  trendSparklineLabel,
+} from "./trends";
 
 const row = (overrides: Partial<TrendRow>): TrendRow => ({
   org_id: 1,
@@ -80,5 +87,27 @@ describe("sparkline", () => {
 
   it("maps the range onto ticks", () => {
     expect(sparkline([0, 1])).toBe("▁█");
+  });
+});
+
+describe("trendSparklineLabel", () => {
+  const trend = (auditId: number, averageCapability: number | null) => ({
+    auditId,
+    auditDate: `2026-01-${String(auditId).padStart(2, "0")}`,
+    name: `Audit ${auditId}`,
+    status: "completed",
+    averageCapability,
+    scoredReqSum: 0,
+    totalReqSum: 0,
+  });
+
+  it("describes the plotted values oldest to newest", () => {
+    expect(trendSparklineLabel([trend(1, 1), trend(2, null), trend(3, 2.25)])).toBe(
+      "Capability trend, average level over the last 2 scored audits, oldest to newest: 1.0, 2.3.",
+    );
+  });
+
+  it("says when there is nothing to plot", () => {
+    expect(trendSparklineLabel([])).toBe("Capability trend: no scored audits yet.");
   });
 });

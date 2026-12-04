@@ -18,4 +18,20 @@ describe("decodeHtmlEntities", () => {
   it("keeps plain strings untouched", () => {
     expect(decodeHtmlEntities("Already plain & text")).toBe("Already plain & text");
   });
+
+  it("leaves out-of-range and surrogate code points unchanged without throwing", () => {
+    for (const entity of ["&#x110000;", "&#1114112;", "&#xD800;", "&#57343;", "&#99999999999999999999;"]) {
+      expect(decodeHtmlEntities(`a${entity}b`)).toBe(`a${entity}b`);
+    }
+  });
+
+  it("decodes NUL references like any other scalar value", () => {
+    // U+0000 is never produced: a NUL can truncate text in other consumers (HTML maps it to U+FFFD).
+    expect(decodeHtmlEntities("a&#0;b&#x0000;c")).toBe("a&#0;b&#x0000;c");
+  });
+
+  it("decodes the highest valid code point and zero-padded references", () => {
+    expect(decodeHtmlEntities("&#x10FFFF;")).toBe(String.fromCodePoint(0x10ffff));
+    expect(decodeHtmlEntities("&#x0000041;&#00065;")).toBe("AA");
+  });
 });

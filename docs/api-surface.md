@@ -23,7 +23,14 @@ Route inventory for API v0.1. Base URL: `http://127.0.0.1:1261`. The machine-rea
 
 - Authentication: session cookie only (`audit_fitsm_session`); bearer tokens are not accepted. See [security-model.md](security-model.md).
 - CSRF: every non-GET/HEAD/OPTIONS request needs header `x-audit-fitsm: 1`.
-- Timestamps are ISO 8601 UTC with `Z`, for example `2026-11-20T14:05:09Z`; date-only fields are `yyyy-MM-dd`.
+- Timestamps are ISO 8601 UTC with `Z`, for example `2026-11-20T14:05:09Z`; date-only fields are `yyyy-MM-dd`. `updatedAt` values used for concurrency checks carry milliseconds (`2026-11-20T14:05:09.123Z`).
+- Path IDs (`:orgId`, `:auditId`, `:assessmentId`, `:userId`, `:exportId`) must be positive decimal integers; anything else returns `400 {"error":"Invalid request payload"}`.
+- Request bodies are capped at `MAX_REQUEST_BODY_BYTES` (default 5 MiB); larger bodies return `413 {"error":"Payload too large"}`.
+- Every response except `GET /health` carries `cache-control: no-store`, plus `cross-origin-resource-policy` and `cross-origin-opener-policy: same-origin`.
+- A caller with no role in the org that owns an audit, assessment or export gets `404`, exactly as for a missing record. Members that lack the required role get `403`.
+- Unknown reference values in a write (`requirementCode`, `scoreLabel`, `fieldKey`, `processCode`, `scopeCode`) return `400 {"error":"Invalid request payload","unknown":{...}}` and nothing is written.
+- Partial updates: in assessment, detail and conclusion writes an omitted field keeps its stored value and an explicit `null` clears it.
+- Optimistic concurrency: assessment items, detail items and the conclusion body accept an optional `baseUpdatedUTC` (the `updatedAt` the client last saw, or `null` for "no row yet"). On any mismatch nothing is written and the API returns `409 {"error":"Conflict","conflicts":[...]}` with the current `currentUpdatedUTC` per item. Without `baseUpdatedUTC` the last write wins.
 
 | Status | Meaning |
 |--------|---------|
@@ -31,8 +38,9 @@ Route inventory for API v0.1. Base URL: `http://127.0.0.1:1261`. The machine-rea
 | `401` | no or invalid session |
 | `403` | missing `x-audit-fitsm` header, or role not allowed |
 | `404` | not found |
-| `409` | duplicate, conflicting state or race |
-| `429` | rate limit exceeded |
+| `409` | duplicate, conflicting state, race or concurrency conflict |
+| `413` | request body too large |
+| `429` | rate limit exceeded (with `retry-after`) |
 | `500` | generic `{"error":"Internal server error"}`; details are only logged |
 
 [↑ Back to TOC](#table-of-contents)
@@ -41,13 +49,15 @@ Route inventory for API v0.1. Base URL: `http://127.0.0.1:1261`. The machine-rea
 
 - `POST /auth/login` - body `{ email, password }`; sets the cookie and returns `{ ok: true, expiresInSec }`
 - `POST /auth/refresh` - re-issues the cookie; returns `{ ok: true, expiresInSec }`
-- `POST /auth/logout` - clears the cookie and revokes all sessions of the user
-- `GET /me` - current user and roles
+- `POST /auth/logout` - clears the cookie, revokes all sessions of the user and sends `Clear-Site-Data: "cookies", "storage", "cache"`
+- `GET /me` - current user and roles, plus `sessionExpiresAt` and `sessionMaxExpiresAt`
 
 Behavior notes:
 
 - frontend routes redirect to `/login` when `/me` returns `401`
 - login is rate limited per IP (30) and per email (10) per 15 minutes
+- sessions have an absolute lifetime of `SESSION_MAX_AGE_SEC` (default 12 hours) from login; a refreshed token never expires later than that, and a refresh at or past it returns `401` and clears the cookie
+- tokens issued before this limit existed (no `authTime` claim) work until their own expiry but cannot be refreshed
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -84,6 +94,9 @@ Behavior notes:
 - non-system-admin users are client-scoped (single org); cross-client assignment returns `409`
 - the `system_admin` role cannot be assigned through org-scoped endpoints
 - an org admin cannot reset the password of, or demote, a system admin
+- `POST /orgs/:orgId/users` with an email that already has an account only grants roles; it never changes the password or name. Every case where the account cannot be added (system admin, member of another client, unrelated account) returns the same `409`
+- `PUT /orgs/:orgId/users/:userId/roles` only manages users with a membership (active or archived) in that org; for anyone else, and for a missing user, it returns `404 {"error":"Not found"}` (system admins may manage any user)
+- `createOrgUser.roles` takes at most 20 role codes of up to 64 characters; emails are at most 191 characters
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -97,6 +110,9 @@ Behavior notes:
 Behavior notes:
 
 - `POST /orgs/:orgId/audits` accepts `certGoalLevel` and applies it to all process targets at creation
+- `auditDate` must be a real calendar date (`yyyy-MM-dd`) with a year from 1900 to 2999
+- creating an audit in an archived org returns `409 {"error":"Organisation is archived"}` to a system admin and `404` to everyone else
+- the workspace returns `updatedAt` per requirement and per detail row, and `conclusion.updatedAt` / `conclusionUpdatedAt`, to send back as `baseUpdatedUTC`
 - `GET /audits/:auditId/workspace` returns the combined payload used by the audit page
 
 [↑ Back to TOC](#table-of-contents)
@@ -109,6 +125,8 @@ Behavior notes:
 
 - scope and certification target updates are allowed only while the audit status is `draft`
 - the web workspace uses this endpoint for autosave and the explicit save actions
+- an omitted `customGoalLevel` keeps the stored value; `null` clears it
+- returns `{ updated }`, the number of rows written
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -123,6 +141,8 @@ Behavior notes:
 Behavior notes:
 
 - score, comment and evidence updates are saved through `PUT /audits/:auditId/assessments`
+- items: `{ requirementCode, scoreLabel?, commentText?, evidenceText?, baseUpdatedUTC? }`; a new row without `scoreLabel` starts at `Select …`
+- returns `{ updated, items: [{ requirementCode, updatedAt }] }`; `updated` counts rows actually changed
 - the web workspace uses debounced autosave and visible manual save controls for these updates
 
 [↑ Back to TOC](#table-of-contents)
@@ -132,6 +152,11 @@ Behavior notes:
 - `GET /audits/:auditId/exports`
 - `POST /audits/:auditId/exports/pdf`
 - `GET /audits/:auditId/exports/:exportId/download`
+
+Behavior notes:
+
+- PDF generation is limited per user to `PDF_EXPORT_LIMIT` (default 5) per `PDF_EXPORT_WINDOW_SEC` (default 300); beyond that it returns `429` with `retry-after`
+- only the newest `PDF_EXPORT_KEEP` (default 10) PDFs per audit are kept; older files are deleted and their rows archived
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -153,6 +178,9 @@ Behavior notes:
 
 - details can be edited by normal audit editors while the audit is writable
 - conclusion editing requires lead-auditor-level access
+- `PUT /audits/:auditId/details` items: `{ fieldKey, responseText?, noteText?, baseUpdatedUTC? }`; returns `{ updated, items: [{ fieldKey, updatedAt }] }`
+- `PUT /audits/:auditId/conclusion` body: `{ conclusionText?, baseUpdatedUTC? }`; returns `{ updated, updatedAt }`. A concurrency conflict returns `409 {"error":"Conflict","conflicts":[{ currentUpdatedUTC }]}`
+- `GET` details rows and the conclusion include `updatedAt`
 - the web workspace autosaves these fields and also offers `Save details` and `Save conclusion`
 
 [↑ Back to TOC](#table-of-contents)

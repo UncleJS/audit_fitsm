@@ -16,6 +16,14 @@ describe("formatDateOnly", () => {
   it("returns an empty string for missing values", () => {
     expect(formatDateOnly(null)).toBe("");
   });
+
+  it("returns an empty string for impossible or malformed dates", () => {
+    expect(formatDateOnly("2026-02-30")).toBe("");
+    expect(formatDateOnly("2025-02-29 10:00:00")).toBe("");
+    expect(formatDateOnly("2026-13-01")).toBe("");
+    expect(formatDateOnly("garbage")).toBe("");
+    expect(formatDateOnly("2024-02-29T10:00:00Z")).toBe("2024-02-29");
+  });
 });
 
 describe("formatLocalTimestamp", () => {
@@ -44,6 +52,20 @@ describe("formatLocalTimestamp", () => {
 
   it("returns unparseable input unchanged", () => {
     expect(formatLocalTimestamp("not a date")).toBe("not a date");
+    expect(formatLocalTimestamp("0")).toBe("0");
+    expect(formatLocalTimestamp("2026")).toBe("2026");
+    expect(formatLocalTimestamp("Fri, 02 Oct 2026 18:04:01 GMT")).toBe("Fri, 02 Oct 2026 18:04:01 GMT");
+  });
+
+  it("does not roll impossible calendar fields into another date", () => {
+    expect(formatLocalTimestamp("2026-02-30 10:00:00")).toBe("2026-02-30 10:00:00");
+    expect(formatLocalTimestamp("2026-04-31T00:00:00Z")).toBe("2026-04-31T00:00:00Z");
+    expect(formatLocalTimestamp("2026-10-02 24:00:00")).toBe("2026-10-02 24:00:00");
+  });
+
+  it("accepts milliseconds", () => {
+    expect(formatLocalTimestamp("2026-10-02T18:04:01.123Z")).toBe(formatLocalTimestamp("2026-10-02T18:04:01Z"));
+    expect(formatLocalTimestamp("2026-10-02 18:04:01.5")).toBe(formatLocalTimestamp("2026-10-02 18:04:01"));
   });
 });
 

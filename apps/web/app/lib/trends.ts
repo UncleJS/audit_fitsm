@@ -99,6 +99,17 @@ export const trendSparkline = (trends: AuditTrend[], limit = 10): string =>
       .map((item) => Number(item.averageCapability)),
   );
 
+/** Text alternative for `trendSparkline`: the same values, oldest to newest. */
+export const trendSparklineLabel = (trends: AuditTrend[], limit = 10): string => {
+  const values = trends
+    .filter((item) => item.averageCapability !== null)
+    .slice(-limit)
+    .map((item) => Number(item.averageCapability).toFixed(1));
+  if (!values.length) return "Capability trend: no scored audits yet.";
+  const noun = values.length === 1 ? "audit" : "audits";
+  return `Capability trend, average level over the last ${values.length} scored ${noun}, oldest to newest: ${values.join(", ")}.`;
+};
+
 /** The `limit` most recent audits, newest first. */
 export const latestTrends = (trends: AuditTrend[], limit = 6): AuditTrend[] =>
   [...trends].sort((a, b) => b.auditDate.localeCompare(a.auditDate)).slice(0, limit);

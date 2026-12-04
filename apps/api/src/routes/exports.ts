@@ -2,6 +2,8 @@
 // Copyright (C) 2026 UncleJS
 import { rm } from "node:fs/promises";
 import type { AppBase } from "../app-base";
+import { applySecurityHeaders } from "../app-base";
+import { checkProtectedRateLimit } from "../rate-limit";
 import type { RowDataPacket } from "../support";
 import {
   buildAuditPdfReport,
@@ -27,6 +29,62 @@ import {
   withTransaction,
   writeFile,
 } from "../support";
+import { exportIdsToPrune } from "../validation";
+
+/**
+ * Headers for a file download built as a raw Response: content headers plus the full security header set,
+ * including `cache-control: no-store`, so exports never land in a shared or browser cache.
+ */
+const downloadHeaders = (request: Request, contentHeaders: Record<string, string>): Record<string, string> => {
+  const set = { headers: { ...contentHeaders, "cache-control": "no-store" } as Record<string, string | number> };
+  applySecurityHeaders(set, request);
+  return Object.fromEntries(Object.entries(set.headers).map(([key, value]) => [key, String(value)]));
+};
+
+/**
+ * Keeps only the newest PDF_EXPORT_KEEP exports of an audit: older rows are archived and their files deleted.
+ * Runs after the new export committed; a failure here is logged and never fails the export itself.
+ */
+const pruneOldExports = async (auditId: number): Promise<void> => {
+  try {
+    const [rows] = await db.query<RowDataPacket[]>(
+      `SELECT id
+       FROM audit_pdf_exports
+       WHERE audit_id = ? AND archived_UTC IS NULL
+       ORDER BY generated_UTC DESC, id DESC`,
+      [auditId],
+    );
+    const pruneIds = exportIdsToPrune(
+      rows.map((row) => Number(row.id)),
+      config.pdfExport.keep,
+    );
+    for (const id of pruneIds) {
+      const filePath = await withTransaction(async (conn) => {
+        const [locked] = await conn.query<RowDataPacket[]>(
+          "SELECT file_path FROM audit_pdf_exports WHERE id = ? AND archived_UTC IS NULL FOR UPDATE",
+          [id],
+        );
+        if (!locked.length) return null;
+        await conn.execute(
+          `UPDATE audit_pdf_exports
+           SET archived_UTC = UTC_TIMESTAMP(3), is_current = 0, updated_UTC = UTC_TIMESTAMP(3)
+           WHERE id = ?`,
+          [id],
+        );
+        return String(locked[0].file_path);
+      });
+      if (filePath === null) continue;
+      try {
+        // resolveExportPath refuses paths that escape the exports directory.
+        await rm(resolveExportPath(config.exportsDir, filePath), { force: true });
+      } catch (error) {
+        console.error(`Could not delete pruned export file for export ${id}`, error);
+      }
+    }
+  } catch (error) {
+    console.error(`Could not prune old exports for audit ${auditId}`, error);
+  }
+};
 
 export const registerExportRoutes = (app: AppBase): AppBase =>
   app
@@ -66,7 +124,7 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
 
       return rows;
     })
-    .get("/audits/:auditId/exports/csv", async ({ auth, params, query, set }) => {
+    .get("/audits/:auditId/exports/csv", async ({ auth, params, query, request, set }) => {
       const auditId = Number(params.auditId);
       const report = queryValue(query, "report", "all");
 
@@ -102,13 +160,13 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
       const filename = `audit-${auditId}-${report}-${fileTs()}.csv`;
 
       return new Response(csv, {
-        headers: {
+        headers: downloadHeaders(request, {
           "content-type": "text/csv; charset=utf-8",
           "content-disposition": `attachment; filename="${filename}"`,
-        },
+        }),
       });
     })
-    .get("/orgs/:orgId/exports/csv", async ({ auth, params, query, set }) => {
+    .get("/orgs/:orgId/exports/csv", async ({ auth, params, query, request, set }) => {
       const orgId = Number(params.orgId);
       const report = queryValue(query, "report", "trends");
 
@@ -137,10 +195,10 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
       const csv = rowsToCsv(rows);
       const filename = `org-${orgId}-trends-${fileTs()}.csv`;
       return new Response(csv, {
-        headers: {
+        headers: downloadHeaders(request, {
           "content-type": "text/csv; charset=utf-8",
           "content-disposition": `attachment; filename="${filename}"`,
-        },
+        }),
       });
     })
     .post("/audits/:auditId/exports/pdf", async ({ auth, params, set }) => {
@@ -159,6 +217,18 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
       if (!access.allowed) {
         set.status = 403;
         return forbidden;
+      }
+
+      // PDF generation is expensive: cap it per user so a member cannot exhaust CPU or disk.
+      const pdfRate = checkProtectedRateLimit(
+        `pdf-export:${auth.sub}`,
+        config.pdfExport.windowSec * 1000,
+        config.pdfExport.limit,
+      );
+      if (!pdfRate.allowed) {
+        set.status = 429;
+        set.headers["retry-after"] = String(pdfRate.retryAfterSec ?? 1);
+        return { error: "PDF export rate limit exceeded" };
       }
 
       const [auditRows] = await db.query<RowDataPacket[]>(
@@ -326,6 +396,8 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
         throw error;
       }
 
+      await pruneOldExports(auditId);
+
       set.status = 201;
       return {
         id: exportId,
@@ -335,7 +407,7 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
         reportKind: "FULL_ASSESSMENT_REPORT",
       };
     })
-    .get("/audits/:auditId/exports/:exportId/download", async ({ auth, params, set }) => {
+    .get("/audits/:auditId/exports/:exportId/download", async ({ auth, params, request, set }) => {
       const auditId = Number(params.auditId);
       const exportId = Number(params.exportId);
 
@@ -374,10 +446,10 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
         const absolutePath = resolveExportPath(config.exportsDir, filePath);
         const fileBuffer = await readFileFs(absolutePath);
         return new Response(fileBuffer, {
-          headers: {
+          headers: downloadHeaders(request, {
             "content-type": "application/pdf",
             "content-disposition": contentDispositionAttachment(fileName),
-          },
+          }),
         });
       } catch {
         set.status = 404;
