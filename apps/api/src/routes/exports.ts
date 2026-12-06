@@ -4,6 +4,7 @@ import { rm } from "node:fs/promises";
 import type { AppBase } from "../app-base";
 import { applySecurityHeaders } from "../app-base";
 import { checkProtectedRateLimit } from "../rate-limit";
+import { protectedBucketStore } from "../rate-limit-db";
 import type { RowDataPacket } from "../support";
 import {
   buildAuditPdfReport,
@@ -219,8 +220,10 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
         return forbidden;
       }
 
-      // PDF generation is expensive: cap it per user so a member cannot exhaust CPU or disk.
-      const pdfRate = checkProtectedRateLimit(
+      // PDF generation is expensive: cap it per user so a member cannot exhaust CPU or disk. The bucket lives in
+      // MariaDB (shared across instances and restarts); a database error throws, so the export is refused.
+      const pdfRate = await checkProtectedRateLimit(
+        protectedBucketStore,
         `pdf-export:${auth.sub}`,
         config.pdfExport.windowSec * 1000,
         config.pdfExport.limit,

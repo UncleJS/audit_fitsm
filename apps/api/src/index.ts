@@ -2,6 +2,7 @@
 // Copyright (C) 2026 UncleJS
 import { createAppBase } from "./app-base";
 import { config } from "./config";
+import { startProtectedLimitMaintenance } from "./rate-limit-db";
 import { registerAuditRoutes } from "./routes/audits";
 import { registerAuthRoutes } from "./routes/auth";
 import { registerExportRoutes } from "./routes/exports";
@@ -15,6 +16,9 @@ app.listen({
   port: config.appPort,
   maxRequestBodySize: config.maxRequestBodyBytes * 4,
 });
+
+// Purges expired login/PDF buckets and stale trusted login sources in MariaDB (unref'd timer, errors logged).
+startProtectedLimitMaintenance();
 
 console.log(`API running on http://localhost:${config.appPort}`);
 console.log(`Swagger docs at http://localhost:${config.appPort}/docs`);

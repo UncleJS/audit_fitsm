@@ -14,6 +14,9 @@
 //
 // Environment: API_BASE_URL (alias TEST_API_URL), TEST_ADMIN_EMAIL, TEST_ADMIN_PASSWORD.
 // ADVERSARIAL_SKIP_LOGIN_FLOOD=1 skips the login flood (it fills the per-IP login bucket for 15 minutes).
+// Login and PDF-export buckets live in MariaDB (rate_limit_buckets), so restarting the API does NOT clear them:
+// a re-run from the same client IP within the login window can fail at its first logins with 429. Wait for the
+// window to pass, set ADVERSARIAL_SKIP_LOGIN_FLOOD=1, or (dev only) empty rate_limit_buckets before re-running.
 
 const apiBase = process.env.API_BASE_URL ?? process.env.TEST_API_URL ?? "http://localhost:1261";
 const adminEmail = process.env.TEST_ADMIN_EMAIL ?? "admin@example.com";
@@ -1218,6 +1221,8 @@ const main = async (): Promise<void> => {
 
   await check("F", "login flood on a throwaway email -> 429 with retry-after, nosniff, CSP", async () => {
     if (skipLoginFlood) skip("ADVERSARIAL_SKIP_LOGIN_FLOOD=1");
+    // The 429 can come from the per-IP or the per-(email, IP) bucket; both are persistent (MariaDB) and survive
+    // an API restart. The throwaway email has no trusted sources, so the global email backstop applies as well.
     const email = emailFor("flood");
     let limited: ApiResponse | null = null;
     let attempts = 0;

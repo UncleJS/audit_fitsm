@@ -36,17 +36,81 @@ export const originOf = (value: string | undefined | null): string | null => {
   }
 };
 
+/** Hostnames the Host header may name when NEXT_PUBLIC_API_URL is unset (WEB_ALLOWED_HOSTS default). */
+export const DEFAULT_ALLOWED_HOSTS = ["127.0.0.1", "localhost"] as const;
+
+const DNS_NAME = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/;
+const IPV6_BODY = /^[0-9a-f.]*:[0-9a-f.]*:[0-9a-f:.]*$/; // at least two colons
+
 /**
- * Origin the browser will call for the API: NEXT_PUBLIC_API_URL when set, else the page's own
- * hostname on DEFAULT_API_PORT (same rule as apiBaseUrl()). Returns null for a hostname that is
- * not a plain DNS name or IP literal, so request headers can never inject CSP syntax.
+ * Canonical form of a hostname for allowlist comparison: lower case, IPv6 literals without
+ * brackets. Returns null for anything that is not a plain DNS name or IP literal (ports,
+ * schemes, paths, whitespace, wildcards).
  */
-export const apiOriginFor = (configured: string | undefined, protocol: string, hostname: string): string | null => {
+export const normalizeHostname = (value: string): string | null => {
+  let host = value.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+    return host.includes(":") && IPV6_BODY.test(host) ? host : null;
+  }
+  if (host.includes(":")) return IPV6_BODY.test(host) ? host : null;
+  return DNS_NAME.test(host) ? host : null;
+};
+
+/**
+ * Parses WEB_ALLOWED_HOSTS (comma-separated hostnames, case-insensitive). Unset or blank gives
+ * DEFAULT_ALLOWED_HOSTS. Malformed entries are dropped; if none survive, the set is empty and no
+ * Host-derived API origin is ever allowed (fail closed).
+ */
+export const parseAllowedHosts = (raw: string | undefined | null): ReadonlySet<string> => {
+  if (!raw?.trim()) return new Set<string>(DEFAULT_ALLOWED_HOSTS);
+  const hosts = new Set<string>();
+  for (const entry of raw.split(",")) {
+    const host = normalizeHostname(entry);
+    if (host) hosts.add(host);
+  }
+  return hosts;
+};
+
+/** True when `hostname` (as parsed from the Host header) is in the allowlist. */
+export const isAllowedHost = (hostname: string, allowed: ReadonlySet<string>): boolean => {
+  const host = normalizeHostname(hostname);
+  return host !== null && allowed.has(host);
+};
+
+/**
+ * Origin the browser will call for the API: NEXT_PUBLIC_API_URL when set and valid, else the
+ * page's own hostname on DEFAULT_API_PORT (same rule as apiBaseUrl()) — but only when that
+ * hostname is in `allowedHosts`, because it comes from the client-controlled Host header.
+ * Returns null otherwise, so connect-src stays 'self' and headers can never inject CSP syntax
+ * or widen the policy to an arbitrary origin.
+ */
+export const apiOriginFor = (
+  configured: string | undefined,
+  protocol: string,
+  hostname: string,
+  allowedHosts: ReadonlySet<string> = parseAllowedHosts(undefined),
+): string | null => {
   const fromEnv = originOf(configured);
   if (fromEnv) return fromEnv;
   if (protocol !== "http:" && protocol !== "https:") return null;
   if (!HOSTNAME.test(hostname)) return null;
+  if (!isAllowedHost(hostname, allowedHosts)) return null;
   return `${protocol}//${hostname}:${DEFAULT_API_PORT}`;
+};
+
+/**
+ * Warning to log (once per process) when a production build has no usable NEXT_PUBLIC_API_URL,
+ * or null when none is needed.
+ */
+export const missingApiUrlWarning = (nodeEnv: string | undefined, configured: string | undefined): string | null => {
+  if (nodeEnv !== "production" || originOf(configured)) return null;
+  return (
+    "[csp] NEXT_PUBLIC_API_URL is not set (or not a valid http(s) URL). The API origin in connect-src " +
+    "falls back to the request Host header on port " +
+    DEFAULT_API_PORT +
+    ", limited to WEB_ALLOWED_HOSTS. Set NEXT_PUBLIC_API_URL at build time for deployments behind a reverse proxy."
+  );
 };
 
 export type CspOptions = {

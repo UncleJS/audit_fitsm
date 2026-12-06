@@ -16,6 +16,7 @@ This review covered the API (`apps/api`), the web UI (`apps/web`) and the contai
   - [Low](#low)
 - [Failures found during verification](#failures-found-during-verification)
 - [Remaining risks](#remaining-risks)
+  - [Resolved since the review](#resolved-since-the-review)
 - [Categories skipped](#categories-skipped)
 - [Recommended tools](#recommended-tools)
 
@@ -141,14 +142,11 @@ Fixed:
 
 ## Remaining risks
 
-Ranked from most to least severe. None is critical or high.
+Ranked from most to least severe. None is critical or high. The three medium risks listed in the original review were fixed on 2026-12-06 (see [Resolved since the review](#resolved-since-the-review)).
 
 | Severity | Risk | Recommendation |
 |----------|------|----------------|
-| Medium | The per-email login lockout can lock a known user out (lockout DoS) | Keep the per-IP limit primary. Add a CAPTCHA or a delay after N failures instead of a hard lock, or notify the user |
-| Medium | Rate-limit and PDF buckets are in memory: they reset on restart and are not shared between instances | Move them to MariaDB or Redis before scaling beyond one API instance |
-| Medium | Behind a reverse proxy, CSP `connect-src` comes from the Host header | Set `NEXT_PUBLIC_API_URL` in every proxied deployment (documented in the security model) |
-| Low | IPv6 clients can rotate through a /64 to get around per-IP limits | Key IPv6 limits on the /64 prefix |
+| Low | IPv6 clients can rotate through a /64 to get around the general per-IP request limit (login limits are keyed per /64 since 2026-12-06) | Key the general request limiter on the /64 prefix too |
 | Low | The session cookie has no `Secure` flag on the loopback runtime | Turn on `Secure` whenever it is served over HTTPS (behind TLS) |
 | Low | `style-src 'unsafe-inline'` | Move inline styles to classes or nonce them, then drop it |
 | Low | The concurrency check compares stamps at millisecond precision, so two commits in the same millisecond look equal | An integer `version` column per row |
@@ -160,6 +158,14 @@ Ranked from most to least severe. None is critical or high.
 | Low | No CSV BOM (Excel may misread UTF-8); no list virtualization in the workspace; footer has no AGPL §13 source link | Add a BOM option, virtualize long lists, and link the source in the footer |
 | Info | `install.sh --start` does not run migrations, so `/ready` returns 503 until `migrate.sh` runs | Documented in the README |
 | Info | `force-dynamic` layout (needed for the CSP nonce) turns off static rendering | Acceptable for an authenticated app |
+
+### Resolved since the review
+
+| Severity | Risk | Status |
+|----------|------|--------|
+| Medium | The per-email login lockout could lock a known user out (lockout DoS) | Fixed 2026-12-06. After a successful login the source (IPv4 address or IPv6 /64) is HMAC-hashed and stored as trusted for that user for `LOGIN_TRUSTED_SOURCE_RETENTION_DAYS` (default `90`). Trusted sources skip the global per-email backstop but still face the per-IP and per-(email, IP) limits; untrusted sources stay blocked. |
+| Medium | Rate-limit and PDF buckets were in memory: they reset on restart and were not shared between instances | Fixed 2026-12-06. Login and per-user PDF export buckets now live in MariaDB (`rate_limit_buckets`, `login_trusted_sources`; keys stored only as HMAC-SHA256 hashes keyed with `JWT_SECRET`), survive API restarts, are shared between instances and fail closed on DB errors. The general per-request limiter stays in memory, per instance. |
+| Medium | Behind a reverse proxy, CSP `connect-src` came from the Host header | Fixed 2026-12-06. Without `NEXT_PUBLIC_API_URL`, the Host-derived API origin is used only for hosts in the new `WEB_ALLOWED_HOSTS` allowlist (default `127.0.0.1,localhost`); otherwise `connect-src` is `'self'` only. `NEXT_PUBLIC_API_URL` always wins, and a production server without it logs a one-time warning. |
 
 [↑ Back to TOC](#table-of-contents)
 
