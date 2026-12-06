@@ -35,15 +35,30 @@ type OrgUserRow = {
   roles: string[];
 };
 
+type MessageVariant = "info" | "success" | "warning" | "error";
+type UiMessage = { text: string; variant: MessageVariant };
+
 const toUiError = (
   status: number,
   body: { error?: string; details?: { fieldErrors?: Record<string, unknown> } },
   fallback: string,
-): string => {
+): UiMessage => {
   const raw = String(body?.error ?? "").toLowerCase();
   if (status === 409 && raw.includes("already scoped to another client")) {
-    return "This user already belongs to another client. Only system admins can assign users across multiple clients.";
+    return {
+      text: "This user already belongs to another client. Only system admins can assign users across multiple clients.",
+      variant: "warning",
+    };
   }
+  return { text: toUiErrorText(status, raw, body, fallback), variant: "error" };
+};
+
+const toUiErrorText = (
+  status: number,
+  raw: string,
+  body: { error?: string; details?: { fieldErrors?: Record<string, unknown> } },
+  fallback: string,
+): string => {
   if (status === 400 && raw.includes("invalid user payload")) {
     const fieldErrors = body?.details?.fieldErrors ?? {};
     const messages = Object.entries(fieldErrors)
@@ -74,18 +89,15 @@ export default function AdminPage() {
   const [isCreatingUser, setIsCreatingUser] = useState(false);
   const [rbacDensity, setRbacDensity] = useState<"comfortable" | "compact">("comfortable");
   const [savingRolesByUserId, setSavingRolesByUserId] = useState<Record<string, boolean>>({});
-  const [message, setMessage] = useState("");
+  // Each message carries its own variant; the tone is never guessed from the wording.
+  const [notice, setNotice] = useState<UiMessage>({ text: "", variant: "info" });
+  const setMessage = (text: string, variant: MessageVariant = "info") => setNotice({ text, variant });
+  const showMessage = (next: UiMessage) => setNotice(next);
+  const message = notice.text;
   const usersControllerRef = useRef<AbortController | null>(null);
 
   const hasAdminAccess = useMemo(() => hasAdminRole(me), [me]);
-  const messageVariant = useMemo<"info" | "success" | "warning" | "error">(() => {
-    const text = String(message || "").toLowerCase();
-    if (!text) return "info";
-    if (text.includes("already belongs to another client")) return "warning";
-    if (text.includes("failed") || text.includes("error") || text.includes("forbidden")) return "error";
-    if (text.includes("created") || text.includes("updated") || text.includes("archived")) return "success";
-    return "info";
-  }, [message]);
+  const messageVariant = notice.variant;
 
   const isRbacCompact = rbacDensity === "compact";
   const roleGridCols = isRbacCompact ? "grid-cols-3" : "grid-cols-2";
@@ -145,7 +157,8 @@ export default function AdminPage() {
       if (!res.ok) {
         setOrgUsers([]);
         setRoleEditsByUserId({});
-        if (res.status !== 401) setMessage(await apiErrorMessage(res, "Unable to load users for this client."));
+        if (res.status !== 401)
+          setMessage(await apiErrorMessage(res, "Unable to load users for this client."), "error");
         return;
       }
 
@@ -159,7 +172,7 @@ export default function AdminPage() {
       if (signal.aborted || isAbortError(error)) return;
       setOrgUsers([]);
       setRoleEditsByUserId({});
-      setMessage(`Unable to load users for this client. ${NETWORK_ERROR_MESSAGE}`);
+      setMessage(`Unable to load users for this client. ${NETWORK_ERROR_MESSAGE}`, "error");
     }
   };
 
@@ -193,7 +206,7 @@ export default function AdminPage() {
     if (!me) return;
 
     if (!hasAdminAccess) {
-      setMessage("Admin role required. Redirecting to Clients page...");
+      setMessage("Admin role required. Redirecting to Clients page...", "warning");
       const timeout = setTimeout(() => {
         window.location.href = "/";
       }, 900);
@@ -254,7 +267,11 @@ export default function AdminPage() {
 
   const updateRbacDensity = (density: "comfortable" | "compact") => {
     setRbacDensity(density);
-    if (typeof window !== "undefined") window.sessionStorage.setItem("audit_fitsm_rbac_density", density);
+    try {
+      window.sessionStorage.setItem("audit_fitsm_rbac_density", density);
+    } catch {
+      // Storage unavailable (private mode, quota, disabled): the choice lasts for this page only.
+    }
   };
 
   const createOrgUser = async (event: FormEvent<HTMLFormElement>) => {
@@ -264,11 +281,11 @@ export default function AdminPage() {
     const email = newUserEmail.trim();
     const displayName = newUserDisplayName.trim();
     const password = newUserPassword;
-    if (!selectedClientId) return setMessage("Select a client first.");
-    if (!email.includes("@")) return setMessage("Enter a valid email address.");
-    if (displayName.length < 2) return setMessage("Display name must be at least 2 characters.");
-    if (password.length < 8) return setMessage("Temporary password must be at least 8 characters.");
-    if (newUserRoles.length === 0) return setMessage("Select at least one role.");
+    if (!selectedClientId) return setMessage("Select a client first.", "error");
+    if (!email.includes("@")) return setMessage("Enter a valid email address.", "error");
+    if (displayName.length < 2) return setMessage("Display name must be at least 2 characters.", "error");
+    if (password.length < 8) return setMessage("Temporary password must be at least 8 characters.", "error");
+    if (newUserRoles.length === 0) return setMessage("Select at least one role.", "error");
 
     setIsCreatingUser(true);
     try {
@@ -279,18 +296,18 @@ export default function AdminPage() {
 
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        setMessage(toUiError(res.status, body, "User creation failed."));
+        showMessage(toUiError(res.status, body, "User creation failed."));
         return;
       }
 
-      setMessage("Organization user created.");
+      setMessage("Organization user created.", "success");
       setNewUserEmail("");
       setNewUserDisplayName("");
       setNewUserPassword("");
       setNewUserRoles(["viewer"]);
       await loadOrgUsers(selectedClientId);
     } catch {
-      setMessage(`User creation failed. ${NETWORK_ERROR_MESSAGE}`);
+      setMessage(`User creation failed. ${NETWORK_ERROR_MESSAGE}`, "error");
     } finally {
       setIsCreatingUser(false);
     }
@@ -298,12 +315,12 @@ export default function AdminPage() {
 
   const saveUserRoles = async (userId: number) => {
     setMessage("");
-    if (!selectedClientId) return setMessage("Select a client first.");
+    if (!selectedClientId) return setMessage("Select a client first.", "error");
 
     const key = String(userId);
     const roles = roleEditsByUserId[key] ?? [];
     if (roles.length === 0)
-      return setMessage("At least one role is required. Use Archive in Client to remove all roles.");
+      return setMessage("At least one role is required. Use Archive in Client to remove all roles.", "error");
 
     setSavingRolesByUserId((prev) => ({ ...prev, [key]: true }));
     try {
@@ -314,14 +331,14 @@ export default function AdminPage() {
 
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        setMessage(toUiError(res.status, body, "Role update failed."));
+        showMessage(toUiError(res.status, body, "Role update failed."));
         return;
       }
 
-      setMessage(`Roles updated for user ${userId}.`);
+      setMessage(`Roles updated for user ${userId}.`, "success");
       await loadOrgUsers(selectedClientId);
     } catch {
-      setMessage(`Role update failed. ${NETWORK_ERROR_MESSAGE}`);
+      setMessage(`Role update failed. ${NETWORK_ERROR_MESSAGE}`, "error");
     } finally {
       setSavingRolesByUserId((prev) => ({ ...prev, [key]: false }));
     }
@@ -329,7 +346,7 @@ export default function AdminPage() {
 
   const archiveUserInClient = async (userId: number) => {
     setMessage("");
-    if (!selectedClientId) return setMessage("Select a client first.");
+    if (!selectedClientId) return setMessage("Select a client first.", "error");
     if (!window.confirm("Archive this user in the selected client? Their roles in this client will be removed."))
       return;
 
@@ -341,13 +358,13 @@ export default function AdminPage() {
         body: JSON.stringify({ roles: [] }),
       });
       if (!res.ok) {
-        setMessage(await apiErrorMessage(res, "User archive failed."));
+        setMessage(await apiErrorMessage(res, "User archive failed."), "error");
         return;
       }
-      setMessage(`User ${userId} archived in selected client.`);
+      setMessage(`User ${userId} archived in selected client.`, "success");
       await loadOrgUsers(selectedClientId);
     } catch {
-      setMessage(`User archive failed. ${NETWORK_ERROR_MESSAGE}`);
+      setMessage(`User archive failed. ${NETWORK_ERROR_MESSAGE}`, "error");
     } finally {
       setSavingRolesByUserId((prev) => ({ ...prev, [key]: false }));
     }
@@ -363,17 +380,17 @@ export default function AdminPage() {
         body: JSON.stringify({ name: newClientName }),
       });
       if (!res.ok) {
-        setMessage(await apiErrorMessage(res, "Client creation failed."));
+        setMessage(await apiErrorMessage(res, "Client creation failed."), "error");
         return;
       }
 
       const created = await res.json();
       setNewClientName("");
-      setMessage(`Client '${decodeHtmlEntities(created.name)}' created.`);
+      setMessage(`Client '${decodeHtmlEntities(created.name)}' created.`, "success");
       await loadClients();
       setSelectedClientId(Number(created.id));
     } catch {
-      setMessage(`Client creation failed. ${NETWORK_ERROR_MESSAGE}`);
+      setMessage(`Client creation failed. ${NETWORK_ERROR_MESSAGE}`, "error");
     } finally {
       setIsCreatingClient(false);
     }
@@ -430,11 +447,12 @@ export default function AdminPage() {
           </Card>
         </div>
 
-        {message ? (
-          <div role="status" className={`rounded-2xl border px-4 py-3 text-sm font-medium ${messageTone}`}>
-            {message}
-          </div>
-        ) : null}
+        {/* Mounted from the first render so screen readers announce each new message. */}
+        <div role="status" aria-live="polite">
+          {message ? (
+            <div className={`rounded-2xl border px-4 py-3 text-sm font-medium ${messageTone}`}>{message}</div>
+          ) : null}
+        </div>
 
         {loadError ? (
           <div

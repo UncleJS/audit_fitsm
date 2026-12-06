@@ -23,6 +23,17 @@ export const config = {
   appPort: envNumber("APP_PORT", 1261),
   jwtSecret: rejectDefaultSecret("JWT_SECRET", readEnv("JWT_SECRET"), "replace-with-strong-secret"),
   jwtTtlSec: Math.max(60, envNumber("JWT_TTL_SEC", 900)),
+  /** Absolute session lifetime from login; refresh cannot extend a session past it. */
+  sessionMaxAgeSec: Math.max(60, envNumber("SESSION_MAX_AGE_SEC", 43200)),
+  /** Largest accepted request body; larger bodies get 413. */
+  maxRequestBodyBytes: Math.floor(envNumber("MAX_REQUEST_BODY_BYTES", 5 * 1024 * 1024)),
+  pdfExport: {
+    /** PDF exports per user per window. */
+    limit: Math.floor(envNumber("PDF_EXPORT_LIMIT", 5)),
+    windowSec: envNumber("PDF_EXPORT_WINDOW_SEC", 300),
+    /** Stored PDFs kept per audit; older files are deleted and their rows archived. */
+    keep: Math.max(1, Math.floor(envNumber("PDF_EXPORT_KEEP", 10))),
+  },
   exportsDir: process.env.EXPORTS_DIR ?? "/workspace/data/exports",
   trustProxy: process.env.TRUST_PROXY === "1",
   rateLimit: {

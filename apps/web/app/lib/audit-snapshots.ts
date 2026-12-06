@@ -6,6 +6,9 @@
  * A section is dirty when its current snapshot differs from the last snapshot the server accepted.
  */
 
+/** Score label of a requirement that has not been scored yet. */
+export const UNSCORED_LABEL = "Select …";
+
 export type WorkspaceSection = "scope" | "assessments" | "details" | "conclusion";
 export const WORKSPACE_SECTIONS: WorkspaceSection[] = ["scope", "assessments", "details", "conclusion"];
 
@@ -34,7 +37,7 @@ export const normalizeAssessmentItems = (source: Record<string, any>): Assessmen
   Object.values(source)
     .map((item: any) => ({
       requirementCode: String(item.requirementCode ?? ""),
-      scoreLabel: String(item.scoreLabel ?? "Select …"),
+      scoreLabel: String(item.scoreLabel ?? UNSCORED_LABEL),
       commentText: String(item.commentText ?? ""),
       evidenceText: String(item.evidenceText ?? ""),
     }))
@@ -79,7 +82,7 @@ export const editsFromWorkspace = (data: any): WorkspaceEdits => {
     for (const req of group.requirements ?? []) {
       edits[String(req.assessmentId)] = {
         requirementCode: req.requirementCode,
-        scoreLabel: req.scoreLabel ?? "Select …",
+        scoreLabel: req.scoreLabel ?? UNSCORED_LABEL,
         commentText: req.commentText ?? "",
         evidenceText: req.evidenceText ?? "",
       };
@@ -128,10 +131,44 @@ export const changedAssessmentItems = (current: string, saved: string): Assessme
 
 export const detailsPayloadFromSnapshot = (snapshot: string): DetailEdit[] => parseList<DetailEdit>(snapshot);
 
+/** Detail items in `current` that differ from the last saved snapshot (the API upserts each item independently). */
+export const changedDetailItems = (current: string, saved: string): DetailEdit[] => {
+  const previous = new Map(parseList<DetailEdit>(saved).map((item) => [item.fieldKey, JSON.stringify(item)]));
+  return parseList<DetailEdit>(current).filter((item) => previous.get(item.fieldKey) !== JSON.stringify(item));
+};
+
+/** Normalized JSON of one assessment row, comparable with rows inside an assessments snapshot. */
+export const assessmentRowJson = (row: unknown): string =>
+  JSON.stringify(normalizeAssessmentItems({ row: row as any })[0]);
+
+/** Normalized JSON of one detail row, comparable with rows inside a details snapshot. */
+export const detailRowJson = (row: unknown): string => JSON.stringify(normalizeDetailItems({ row: row as any })[0]);
+
+/** Row key -> normalized row JSON for a list snapshot (assessments by requirementCode, details by fieldKey). */
+export const rowsByKey = (snapshot: string, keyField: "requirementCode" | "fieldKey"): Map<string, string> =>
+  new Map(
+    parseList<Record<string, unknown>>(snapshot).map((item) => [String(item[keyField] ?? ""), JSON.stringify(item)]),
+  );
+
 export const conclusionPayloadFromSnapshot = (snapshot: string): { conclusionText: string } => {
   try {
     return { conclusionText: String(JSON.parse(snapshot)?.conclusionText ?? "") };
   } catch {
     return { conclusionText: "" };
   }
+};
+
+export type ScoredCount = { scored: number; total: number };
+
+/** Counts requirements with a real score, preferring unsaved edits over the saved value. */
+export const scoredCountOf = (
+  requirements: Array<{ assessmentId: unknown; scoreLabel?: string | null }> | null | undefined,
+  edits: Record<string, { scoreLabel?: string } | undefined>,
+): ScoredCount => {
+  const list = requirements ?? [];
+  const scored = list.filter((req) => {
+    const label = String(edits[String(req.assessmentId)]?.scoreLabel ?? req.scoreLabel ?? "").trim();
+    return label !== "" && label !== UNSCORED_LABEL;
+  }).length;
+  return { scored, total: list.length };
 };

@@ -156,7 +156,7 @@ Containerfile      dev image (UBI 10 minimal + Bun, runs as non-root user app)
 
 ## Quick start
 
-1. Install: checks prerequisites, creates the Podman secrets, copies the Quadlet units to `~/.config/containers/systemd/`, reloads systemd and builds the image. `--start` starts the stack afterwards.
+1. Install: checks prerequisites, creates the Podman secrets, copies the Quadlet units to `~/.config/containers/systemd/`, reloads systemd and builds the image. `--start` starts the stack afterwards but does not run migrations; step 2 is always required.
 
 ```bash
 scripts/install.sh --start
@@ -247,12 +247,15 @@ It keeps, unless asked:
 |--------|------|
 | `health-readiness.sh [basic\|extended\|strict]` | Readiness checks inside the dev container (default `strict`). |
 | `integration-test.sh` | Run the API integration suite inside the dev container. |
+| `adversarial-test.sh` | Run the adversarial suite (hostile values, role/status combinations, state abuse, authn/authz, resource abuse) inside the dev container (`bun run adversarial:test`). `ADVERSARIAL_SKIP_LOGIN_FLOOD=1` skips the login-flood test, which otherwise fills the per-IP login bucket for 15 minutes. |
 | `ci-strict.sh` | Container-first strict CI in a throwaway `audit-fitsm-ci` pod with random credentials; prints API/web/DB logs on failure. |
 | `preflight-ports.sh [--allow-pod NAME] PORT...` | Fail if a host port is in use (ports of the named pod are allowed). |
 | `ports.sh [PORT...]` | Show host listeners and Podman mappings (default `1260 1261 1263`). |
 | `check-secrets.sh` | Fail on committed private keys or hard-coded secret values. |
 | `check-ui-date-inputs.sh` | Enforce the date-input wrapper policy in the web UI. |
 | `new-doc.sh <relative-path.md> <title>` | Create a compliant Markdown page from `docs/TEMPLATE.md`. |
+
+`health-readiness.sh`, `integration-test.sh` and `adversarial-test.sh` forward `TEST_ADMIN_EMAIL`, `TEST_ADMIN_PASSWORD` and `API_BASE_URL` into the container when they are set on the host. `TEST_API_URL` is accepted as an alias for `API_BASE_URL`.
 
 `scripts/dev-entrypoint.sh` is the dev container entrypoint (starts API and web). `scripts/run-api.sh` and `scripts/run-web.sh` start an extra API or web process inside the running container for debugging.
 
@@ -327,6 +330,16 @@ See [docs/development-runtime.md](docs/development-runtime.md) for the full work
 - Roles are loaded from the database on each request; role and password changes revoke existing sessions.
 - Non-system-admin users are scoped to a single client (org). An org admin cannot reset or demote a system admin.
 
+Related settings (reference in `.env.example`, parsed in `apps/api/src/config.ts`):
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SESSION_MAX_AGE_SEC` | `43200` | Absolute session lifetime from login (minimum `60`); `/auth/refresh` cannot extend past it. |
+| `MAX_REQUEST_BODY_BYTES` | `5242880` | Largest accepted request body; larger bodies get `413`. |
+| `PDF_EXPORT_LIMIT` | `5` | PDF exports per user per window. |
+| `PDF_EXPORT_WINDOW_SEC` | `300` | Length of that window in seconds. |
+| `PDF_EXPORT_KEEP` | `10` | Stored PDFs kept per audit (minimum `1`); older ones are deleted. |
+
 See [docs/security-model.md](docs/security-model.md).
 
 [↑ Back to TOC](#table-of-contents)
@@ -348,6 +361,7 @@ scripts/health-readiness.sh basic
 scripts/health-readiness.sh extended
 scripts/health-readiness.sh strict   # includes the integration suite
 scripts/integration-test.sh
+scripts/adversarial-test.sh   # ADVERSARIAL_SKIP_LOGIN_FLOOD=1 to skip the login flood
 ```
 
 CI (`.github/workflows/ci.yml`) runs lint, typecheck, unit tests, secret scan, the UI date-input check and ShellCheck, then the Podman integration job through `scripts/ci-strict.sh`. See [docs/integration-testing.md](docs/integration-testing.md) and [docs/ci-runbook.md](docs/ci-runbook.md).

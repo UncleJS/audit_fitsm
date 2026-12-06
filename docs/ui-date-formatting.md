@@ -37,9 +37,11 @@ Policy for date-only inputs, timestamp rendering and UTC handling across the dat
 
 ## Date-only input rule
 
-- Do **not** use a raw `<input type="date">` in page or form code.
-- Use the wrapper component, which renders `yyyy-MM-dd` consistently through a transparent overlay.
-- The native date input is allowed only inside that wrapper.
+- Do **not** use a native `<input type="date">` (or `time`, `datetime-local`, `month`, `week`) or `showPicker()` anywhere, wrapper included. Browsers render them in the locale format.
+- Use the wrapper component: a text field that takes and shows `yyyy-MM-dd`, plus a calendar button.
+- The calendar is custom: a `popover="auto"` dialog with a Monday-first day grid, a `yyyy-MM` month heading, and fixed English weekday names. Day maths runs in UTC (`apps/web/app/lib/calendar.ts`), so daylight-saving changes cannot shift a day.
+- Keyboard: arrows move by day or week, Home/End to the start or end of the week, PageUp/PageDown by month (with Shift, by year), Enter or Space picks, Escape closes and returns focus to the calendar button.
+- Dates outside the API range (`1900-01-01` to `2999-12-31`) cannot be picked.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -54,6 +56,7 @@ Policy for date-only inputs, timestamp rendering and UTC handling across the dat
 ## Implementation in this repo
 
 - Date-only input wrapper: `apps/web/app/components/date-only-input.tsx`
+- Calendar maths: `apps/web/app/lib/calendar.ts`, tested in `apps/web/app/lib/calendar.test.ts` (including property tests)
 - Shared formatters: `apps/web/app/lib/date-format.ts` (`formatDateOnly`, `formatLocalTimestamp`, `localDateString`, `isValidDateOnly`), tested in `apps/web/app/lib/date-format.test.ts`
 - Main users: the dashboard (`apps/web/app/(main)/page.tsx`) and the audit workspace (`apps/web/app/(main)/audits/[auditId]/page.tsx`)
 
@@ -69,6 +72,7 @@ scripts/check-ui-date-inputs.sh
 
 - Open the UI and verify:
   - the audit date field shows `yyyy-MM-dd`
+  - the calendar heading shows `yyyy-MM`, and picking a day fills the field with `yyyy-MM-dd`
   - event, note and export timestamps show local `yyyy-MM-dd HH:mm:ss`
 
 [↑ Back to TOC](#table-of-contents)

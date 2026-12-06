@@ -1,0 +1,1300 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
+//
+// Adversarial black-box suite for the API. Unlike integration-suite.ts it never stops at the first failure:
+// every case runs, is recorded as PASS / FAIL / SKIP with a category letter, and a summary is printed at the end.
+// Exit code is 1 when any case failed.
+//
+// Categories:
+//   A  hostile values (path IDs, dates, lengths, encodings, body size, validation)
+//   B  role x audit-status x operation combinations
+//   D  state abuse (partial updates, optimistic concurrency, races, logout, session lifetime)
+//   E  authentication / authorization (tokens, CSRF, IDOR, takeover, enumeration, cache headers)
+//   F  resource abuse (rate limits, preflight, export spam, floods) - runs last
+//
+// Environment: API_BASE_URL (alias TEST_API_URL), TEST_ADMIN_EMAIL, TEST_ADMIN_PASSWORD.
+// ADVERSARIAL_SKIP_LOGIN_FLOOD=1 skips the login flood (it fills the per-IP login bucket for 15 minutes).
+
+const apiBase = process.env.API_BASE_URL ?? process.env.TEST_API_URL ?? "http://localhost:1261";
+const adminEmail = process.env.TEST_ADMIN_EMAIL ?? "admin@example.com";
+const adminPassword = process.env.TEST_ADMIN_PASSWORD ?? "ChangeMe123!";
+const skipLoginFlood = process.env.ADVERSARIAL_SKIP_LOGIN_FLOOD === "1";
+
+const SESSION_COOKIE = "audit_fitsm_session";
+const USER_PASSWORD = "Adv-ChangeMe-123!";
+const REQUEST_TIMEOUT_MS = 15_000;
+const SESSION_MAX_AGE_SEC = 43_200;
+
+type Category = "A" | "B" | "D" | "E" | "F";
+type Outcome = "PASS" | "FAIL" | "SKIP";
+type CaseResult = { category: Category; name: string; outcome: Outcome; detail: string };
+
+const results: CaseResult[] = [];
+
+class SkipCase extends Error {}
+
+const fail = (message: string): never => {
+  throw new Error(message);
+};
+const skip = (reason: string): never => {
+  throw new SkipCase(reason);
+};
+
+const pad2 = (value: number): string => String(value).padStart(2, "0");
+/** UTC timestamp as yyyy-MM-dd HH:mm:ss. */
+const stampNow = (): string => {
+  const d = new Date();
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(
+    d.getUTCMinutes(),
+  )}:${pad2(d.getUTCSeconds())}`;
+};
+
+const short = (text: string, max = 160): string => {
+  const flat = text.replace(/\s+/g, " ");
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+};
+
+const check = async (category: Category, name: string, fn: () => Promise<void>): Promise<void> => {
+  try {
+    await fn();
+    results.push({ category, name, outcome: "PASS", detail: "" });
+  } catch (error) {
+    if (error instanceof SkipCase) {
+      results.push({ category, name, outcome: "SKIP", detail: error.message });
+    } else {
+      const message = error instanceof Error ? error.message : String(error);
+      results.push({ category, name, outcome: "FAIL", detail: short(message, 300) });
+    }
+  }
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// HTTP helpers
+
+type ApiResponse = {
+  status: number;
+  headers: Headers;
+  text: string;
+  json: any;
+  ms: number;
+};
+
+type RequestOptions = {
+  session?: string;
+  body?: unknown;
+  rawBody?: string;
+  csrf?: boolean;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+};
+
+const api = async (method: string, path: string, options: RequestOptions = {}): Promise<ApiResponse> => {
+  const headers: Record<string, string> = { ...(options.headers ?? {}) };
+  const hasBody = options.body !== undefined || options.rawBody !== undefined;
+  if (hasBody) headers["Content-Type"] = "application/json";
+  if (options.csrf !== false && !["GET", "HEAD", "OPTIONS"].includes(method)) headers["x-audit-fitsm"] = "1";
+  if (options.session) headers.cookie = options.session;
+  const started = Date.now();
+  let res: Response;
+  try {
+    res = await fetch(`${apiBase}${path}`, {
+      method,
+      headers,
+      body: options.rawBody ?? (options.body !== undefined ? JSON.stringify(options.body) : undefined),
+      signal: AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS),
+    });
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "";
+    if (name === "TimeoutError" || name === "AbortError") {
+      fail(`${method} ${path} timed out after ${options.timeoutMs ?? REQUEST_TIMEOUT_MS} ms`);
+    }
+    throw error;
+  }
+  const text = await res.text();
+  let json: any = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  return { status: res.status, headers: res.headers, text, json, ms: Date.now() - started };
+};
+
+const describe = (res: ApiResponse): string => `${res.status} ${short(res.text)}`;
+
+const expectStatus = (res: ApiResponse, expected: number | number[], label: string): void => {
+  const list = Array.isArray(expected) ? expected : [expected];
+  if (!list.includes(res.status)) fail(`${label}: expected ${list.join("|")}, got ${describe(res)}`);
+};
+
+const expectOk = (res: ApiResponse, label: string): void => {
+  if (res.status < 200 || res.status >= 300) fail(`${label}: expected 2xx, got ${describe(res)}`);
+};
+
+const LEAK_PATTERNS: Array<[RegExp, string]> = [
+  [/\bat\s+\S+\s+\(.*:\d+:\d+\)/, "stack trace"],
+  [/\n\s+at\s/, "stack trace"],
+  [/ER_[A-Z_]+/, "ER_ code"],
+  [/SQL/, "SQL"],
+  [/\/workspace\//, "/workspace/ path"],
+];
+
+const expectNoLeak = (res: ApiResponse, label: string): void => {
+  for (const [pattern, what] of LEAK_PATTERNS) {
+    if (pattern.test(res.text)) fail(`${label}: response leaks ${what}: ${short(res.text)}`);
+  }
+};
+
+const sessionFrom = (headers: Headers): string => {
+  const raw = headers.get("set-cookie") ?? "";
+  const pair = raw.split(";")[0]?.trim() ?? "";
+  return pair.startsWith(`${SESSION_COOKIE}=`) && pair.length > SESSION_COOKIE.length + 1 ? pair : "";
+};
+
+const login = async (email: string, password: string): Promise<string> => {
+  const res = await api("POST", "/auth/login", { body: { email, password } });
+  if (res.status !== 200) fail(`login ${email} failed: ${describe(res)}`);
+  return sessionFrom(res.headers) || fail(`login ${email} set no session cookie`);
+};
+
+// JWT helpers (no secret: only decoding and deliberate corruption).
+const b64urlDecode = (segment: string): string => Buffer.from(segment, "base64url").toString("utf8");
+const b64urlEncode = (text: string): string => Buffer.from(text, "utf8").toString("base64url");
+const tokenOf = (session: string): string => decodeURIComponent(session.slice(SESSION_COOKIE.length + 1));
+const cookieOf = (token: string): string => `${SESSION_COOKIE}=${encodeURIComponent(token)}`;
+const jwtPayload = (session: string): Record<string, unknown> => {
+  const parts = tokenOf(session).split(".");
+  return JSON.parse(b64urlDecode(parts[1] ?? "")) as Record<string, unknown>;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Seed data
+
+type Requirement = {
+  assessmentId: number;
+  requirementCode: string;
+  scoreLabel: string;
+  commentText: string | null;
+  evidenceText: string | null;
+  updatedAt: string | null;
+};
+type Group = { processCode: string; certGoalLevel: number | null; requirements: Requirement[] };
+type Workspace = {
+  audit: { status: string };
+  groupedProcesses: Group[];
+  details: Array<{
+    field_key: string;
+    response_text: string | null;
+    note_text: string | null;
+    updated_UTC: string | null;
+    updatedAt?: string | null;
+  }>;
+  conclusion: { conclusion_text: string | null; updated_UTC?: string | null; updatedAt?: string | null };
+  auditEvents: Array<{ event_type: string; new_value_json: unknown }>;
+};
+
+const MATRIX_ROLES = ["org_admin", "lead_auditor", "auditor", "viewer"] as const;
+type MatrixRole = (typeof MATRIX_ROLES)[number] | "outsider";
+
+const stamp = `${Date.now()}`;
+const emailFor = (label: string): string => `adv.${label}.${stamp}@example.com`;
+
+let adminSession = "";
+let adminId = 0;
+
+const getWorkspace = async (auditId: number, session = adminSession): Promise<Workspace> => {
+  const res = await api("GET", `/audits/${auditId}/workspace`, { session });
+  expectOk(res, `workspace ${auditId}`);
+  return res.json as Workspace;
+};
+
+const allRequirements = (ws: Workspace): Requirement[] => ws.groupedProcesses.flatMap((g) => g.requirements);
+const requirementOf = (ws: Workspace, code: string): Requirement =>
+  allRequirements(ws).find((r) => r.requirementCode === code) ?? fail(`requirement ${code} missing from workspace`);
+
+const createClient = async (name: string): Promise<number> => {
+  const res = await api("POST", "/clients", { session: adminSession, body: { name } });
+  expectOk(res, `create client ${name}`);
+  return Number(res.json.id);
+};
+
+const createUser = async (orgId: number, label: string, roles: string[], session = adminSession): Promise<number> => {
+  const res = await api("POST", `/orgs/${orgId}/users`, {
+    session,
+    body: { email: emailFor(label), password: USER_PASSWORD, displayName: `Adv ${label}`, roles },
+  });
+  expectOk(res, `create user ${label}`);
+  return Number(res.json.id);
+};
+
+const createAudit = async (orgId: number, name: string): Promise<number> => {
+  const res = await api("POST", `/orgs/${orgId}/audits`, {
+    session: adminSession,
+    body: { name, auditDate: "2026-06-15" },
+  });
+  expectOk(res, `create audit ${name}`);
+  return Number(res.json.id);
+};
+
+const setStatus = async (auditId: number, status: string): Promise<void> => {
+  const res = await api("PUT", `/audits/${auditId}/status`, { session: adminSession, body: { status } });
+  expectOk(res, `status ${auditId} -> ${status}`);
+};
+
+const historyOf = async (
+  assessmentId: number,
+): Promise<{ events: Array<{ event_type: string }>; notes: unknown[] }> => {
+  const res = await api("GET", `/assessments/${assessmentId}/history`, { session: adminSession });
+  expectOk(res, `history ${assessmentId}`);
+  return res.json;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+
+const main = async (): Promise<void> => {
+  console.log(`[adversarial] ${stampNow()} UTC start, target ${apiBase}, stamp ${stamp}`);
+
+  // ---------------------------------------------------------------- setup (fatal on failure)
+  adminSession = await login(adminEmail, adminPassword);
+  const me = await api("GET", "/me", { session: adminSession });
+  expectOk(me, "admin /me");
+  adminId = Number(me.json.sub);
+
+  const orgA = await createClient(`ADV A ${stamp}`);
+  const orgB = await createClient(`ADV B ${stamp}`);
+  const orgC = await createClient(`ADV C ${stamp}`);
+
+  const userIds: Record<string, Record<string, number>> = { A: {}, B: {} };
+  for (const [key, orgId] of [
+    ["A", orgA],
+    ["B", orgB],
+  ] as const) {
+    for (const role of MATRIX_ROLES) {
+      userIds[key][role] = await createUser(orgId, `${key.toLowerCase()}.${role}`, [role]);
+    }
+  }
+  const logoutUserId = await createUser(orgA, "a.logout", ["auditor"]);
+  const unassignedUserId = await createUser(orgC, "c.unassigned", ["viewer"]);
+  const unassignRes = await api("PUT", `/orgs/${orgC}/users/${unassignedUserId}/roles`, {
+    session: adminSession,
+    body: { roles: [] },
+  });
+  expectOk(unassignRes, "unassign throwaway user");
+
+  const sessions: Record<MatrixRole, string> = {
+    org_admin: await login(emailFor("a.org_admin"), USER_PASSWORD),
+    lead_auditor: await login(emailFor("a.lead_auditor"), USER_PASSWORD),
+    auditor: await login(emailFor("a.auditor"), USER_PASSWORD),
+    viewer: await login(emailFor("a.viewer"), USER_PASSWORD),
+    outsider: await login(emailFor("b.org_admin"), USER_PASSWORD),
+  };
+
+  const auditDraft = await createAudit(orgA, `ADV matrix draft ${stamp}`);
+  const auditProg = await createAudit(orgA, `ADV matrix progress ${stamp}`);
+  const auditDone = await createAudit(orgA, `ADV matrix completed ${stamp}`);
+  const auditWork = await createAudit(orgA, `ADV work ${stamp}`);
+  const auditRace = await createAudit(orgA, `ADV race ${stamp}`);
+  const auditPdf = await createAudit(orgA, `ADV pdf ${stamp}`);
+  const auditB = await createAudit(orgB, `ADV B audit ${stamp}`);
+  await setStatus(auditProg, "in_progress");
+  await setStatus(auditDone, "in_progress");
+  await setStatus(auditDone, "completed");
+  await setStatus(auditRace, "in_progress");
+
+  const wsWork = await getWorkspace(auditWork);
+  const reqs = allRequirements(wsWork);
+  if (reqs.length < 40) fail(`expected a seeded catalog with >= 40 requirements, got ${reqs.length}`);
+  const processCodes = wsWork.groupedProcesses.map((g) => g.processCode);
+  const detailKey = wsWork.details[0]?.field_key ?? fail("no detail fields");
+  const detailKey2 = wsWork.details[1]?.field_key ?? fail("need two detail fields");
+  const matrixReqCode = reqs[reqs.length - 1].requirementCode;
+  const wsB = await getWorkspace(auditB);
+  const bAssessmentId = allRequirements(wsB)[0].assessmentId;
+  const bReqCode = allRequirements(wsB)[0].requirementCode;
+
+  // Requirement codes are handed out to cases so no two cases write the same row.
+  let reqCursor = 0;
+  const nextReq = (): Requirement => reqs[reqCursor++] ?? fail("ran out of requirements for cases");
+
+  console.log(`[adversarial] ${stampNow()} UTC seeded orgs A=${orgA} B=${orgB} C=${orgC}`);
+
+  // ================================================================ A. hostile values
+  const hostileIds = ["abc", "NaN", "-1", "0", "1e309", "0x1", "1.5", "99999999999999999999"];
+  for (const id of hostileIds) {
+    const enc = encodeURIComponent(id);
+    await check("A", `path id '${id}' GET /audits/:id/workspace -> 400|404, no leak`, async () => {
+      const res = await api("GET", `/audits/${enc}/workspace`, { session: adminSession });
+      expectNoLeak(res, "workspace");
+      expectStatus(res, [400, 404], "workspace");
+    });
+    await check("A", `path id '${id}' PUT /audits/:id/assessments -> 400|404, no leak`, async () => {
+      const res = await api("PUT", `/audits/${enc}/assessments`, {
+        session: adminSession,
+        body: { items: [{ requirementCode: matrixReqCode, scoreLabel: "1" }] },
+      });
+      expectNoLeak(res, "assessments");
+      expectStatus(res, [400, 404], "assessments");
+    });
+    await check("A", `path id '${id}' GET /orgs/:id/audits -> 400|404, no leak`, async () => {
+      const res = await api("GET", `/orgs/${enc}/audits`, { session: adminSession });
+      expectNoLeak(res, "org audits");
+      expectStatus(res, [400, 404], "org audits");
+    });
+  }
+
+  const dateCases: Array<[string, boolean]> = [
+    ["2026-02-30", false],
+    ["0000-00-00", false],
+    ["2026-13-01", false],
+    ["2025-02-29", false],
+    ["2024-02-29", true],
+  ];
+  for (const [auditDate, valid] of dateCases) {
+    await check("A", `auditDate ${auditDate} -> ${valid ? "2xx" : "400"}`, async () => {
+      const res = await api("POST", `/orgs/${orgA}/audits`, {
+        session: adminSession,
+        body: { name: `ADV date ${auditDate} ${stamp}`, auditDate },
+      });
+      expectNoLeak(res, "create audit");
+      if (valid) expectOk(res, "valid leap day");
+      else expectStatus(res, 400, "invalid calendar date");
+    });
+  }
+
+  await check("A", "commentText at 20000 chars accepted and round-trips", async () => {
+    const r = nextReq();
+    const text = "x".repeat(20_000);
+    const res = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: text }] },
+    });
+    expectOk(res, "max comment");
+    const after = requirementOf(await getWorkspace(auditWork), r.requirementCode);
+    if (after.commentText !== text) fail(`stored length ${after.commentText?.length}`);
+  });
+  await check("A", "commentText at 20001 chars -> 400", async () => {
+    const res = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: { items: [{ requirementCode: matrixReqCode, scoreLabel: "1", commentText: "x".repeat(20_001) }] },
+    });
+    expectStatus(res, 400, "oversized comment");
+  });
+  await check("A", "audit name at 255 chars accepted", async () => {
+    const name = `ADV ${stamp} `.padEnd(255, "n");
+    const res = await api("POST", `/orgs/${orgA}/audits`, {
+      session: adminSession,
+      body: { name, auditDate: "2026-01-02" },
+    });
+    expectOk(res, "255-char audit name");
+  });
+  await check("A", "audit name at 256 chars -> 400", async () => {
+    const name = `ADV ${stamp} `.padEnd(256, "m");
+    const res = await api("POST", `/orgs/${orgA}/audits`, {
+      session: adminSession,
+      body: { name, auditDate: "2026-01-02" },
+    });
+    expectNoLeak(res, "audit name");
+    expectStatus(res, 400, "256-char audit name");
+  });
+  await check("A", "client name at schema max (191) accepted", async () => {
+    const res = await api("POST", "/clients", {
+      session: adminSession,
+      body: { name: `ADV ${stamp} `.padEnd(191, "c") },
+    });
+    expectOk(res, "191-char client name");
+  });
+  await check("A", "client name at 192 chars -> 400", async () => {
+    const res = await api("POST", "/clients", {
+      session: adminSession,
+      body: { name: `ADV ${stamp} `.padEnd(192, "d") },
+    });
+    expectStatus(res, 400, "192-char client name");
+  });
+  await check("A", "client name at 256 chars -> 400", async () => {
+    const res = await api("POST", "/clients", {
+      session: adminSession,
+      body: { name: `ADV ${stamp} `.padEnd(256, "e") },
+    });
+    expectStatus(res, 400, "256-char client name");
+  });
+
+  const hostileStrings: Array<[string, string]> = [
+    ["null byte", "a\u0000b\u0000c"],
+    ["CRLF", "line1\r\nline2\r\n\r\nline3"],
+    ["RTL override", "abc‮def‬ghi"],
+    ["emoji", "ok 😀 👩‍👩‍👧 🏳️‍🌈"],
+    ["combining marks", "é́́ Z̶͑͢"],
+    ["SQL payload", "'; DROP TABLE users;--"],
+    ["XSS payload", "<script>alert(1)</script>"],
+    ["mustache template", "{{7*7}}"],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: deliberate template-injection payload
+    ["JS template", "${7*7}"],
+    ["out-of-range entity", "&#x110000;"],
+    ["surrogate entity", "&#xD800;"],
+  ];
+
+  // All hostile comment/evidence values go out in one PUT, then come back via one workspace read.
+  const hostileTargets = hostileStrings.map(([label, value]) => ({ label, value, req: nextReq() }));
+  let hostileWs: Workspace | null = null;
+  let hostilePutError = "";
+  {
+    const res = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: {
+        items: hostileTargets.map((t) => ({
+          requirementCode: t.req.requirementCode,
+          scoreLabel: "2",
+          commentText: `c:${t.value}`,
+          evidenceText: `e:${t.value}`,
+        })),
+      },
+    });
+    if (res.status !== 200) hostilePutError = describe(res);
+    else hostileWs = await getWorkspace(auditWork);
+  }
+  for (const t of hostileTargets) {
+    await check("A", `${t.label} in commentText/evidenceText round-trips byte-identical`, async () => {
+      if (!hostileWs) fail(`bulk PUT failed: ${hostilePutError}`);
+      const after = requirementOf(hostileWs as Workspace, t.req.requirementCode);
+      if (after.commentText !== `c:${t.value}`) fail(`comment came back as ${JSON.stringify(after.commentText)}`);
+      if (after.evidenceText !== `e:${t.value}`) fail(`evidence came back as ${JSON.stringify(after.evidenceText)}`);
+    });
+  }
+  for (const [label, value] of hostileStrings) {
+    await check("A", `${label} in client name round-trips byte-identical`, async () => {
+      const name = `ADV ${stamp} ${label} [${value}] end`;
+      const res = await api("POST", "/clients", { session: adminSession, body: { name } });
+      // No leak check here: the response echoes the name, which may itself contain "SQL".
+      expectOk(res, "create client");
+      const id = Number(res.json.id);
+      const list = await api("GET", "/clients", { session: adminSession });
+      expectOk(list, "list clients");
+      const row = (list.json as Array<{ id: number; name: string }>).find((c) => Number(c.id) === id);
+      if (!row) fail("created client not listed");
+      if (row?.name !== name) fail(`name came back as ${JSON.stringify(row?.name)}`);
+    });
+  }
+
+  await check("A", "6 MB JSON body -> 413", async () => {
+    const big = "x".repeat(6 * 1024 * 1024);
+    const res = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      rawBody: JSON.stringify({ items: [{ requirementCode: matrixReqCode, scoreLabel: "1", commentText: big }] }),
+      // The 413 arrives before the upload ends; Bun's fetch would reuse that half-written connection for the
+      // next test and stall it, so this request gets its own connection.
+      headers: { connection: "close" },
+      timeoutMs: 30_000,
+    });
+    expectNoLeak(res, "big body");
+    expectStatus(res, 413, "oversized body");
+  });
+  await check("A", "10k-level nested JSON -> 400|413 within 15 s", async () => {
+    const depth = 10_000;
+    const nested = `{"items":${"[".repeat(depth)}${"]".repeat(depth)}}`;
+    const res = await api("PUT", `/audits/${auditWork}/assessments`, { session: adminSession, rawBody: nested });
+    expectNoLeak(res, "nested body");
+    expectStatus(res, [400, 413], "deeply nested body");
+  });
+
+  await check("A", "unknown scoreLabel -> 400 (no silent reset)", async () => {
+    const r = nextReq();
+    await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "3" }] },
+    });
+    const res = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "not-a-score" }] },
+    });
+    const after = requirementOf(await getWorkspace(auditWork), r.requirementCode);
+    expectStatus(res, 400, "unknown scoreLabel");
+    if (after.scoreLabel !== "3") fail(`score changed to ${after.scoreLabel}`);
+  });
+  await check("A", "unknown requirementCode -> 400", async () => {
+    const res = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: { items: [{ requirementCode: `NOPE-${stamp}`, scoreLabel: "1" }] },
+    });
+    expectStatus(res, 400, "unknown requirementCode");
+  });
+  await check("A", "unknown processCode in scope-targets -> 400", async () => {
+    const res = await api("PUT", `/audits/${auditWork}/scope-targets`, {
+      session: adminSession,
+      body: { items: [{ processCode: `NOPE-${stamp}`, certGoalLevel: 2, scopeCode: "IN_SCOPE" }] },
+    });
+    expectStatus(res, 400, "unknown processCode");
+  });
+  await check("A", "certGoalLevel as array [3] -> 400", async () => {
+    const res = await api("PUT", `/audits/${auditWork}/scope-targets`, {
+      session: adminSession,
+      body: { items: [{ processCode: processCodes[0], certGoalLevel: [3], scopeCode: "IN_SCOPE" }] },
+    });
+    expectStatus(res, 400, "array certGoalLevel");
+  });
+  await check("A", "certGoalLevel as non-numeric string -> 400", async () => {
+    const res = await api("PUT", `/audits/${auditWork}/scope-targets`, {
+      session: adminSession,
+      body: { items: [{ processCode: processCodes[0], certGoalLevel: "high", scopeCode: "IN_SCOPE" }] },
+    });
+    expectStatus(res, 400, "string certGoalLevel");
+  });
+  await check("A", "items as object -> 400", async () => {
+    const res = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: { items: { requirementCode: matrixReqCode, scoreLabel: "1" } },
+    });
+    expectStatus(res, 400, "object items");
+  });
+  await check("A", "createOrgUser with 1000 roles -> 400", async () => {
+    const res = await api("POST", `/orgs/${orgA}/users`, {
+      session: adminSession,
+      body: {
+        email: emailFor("a.manyroles"),
+        password: USER_PASSWORD,
+        displayName: "Adv many roles",
+        roles: Array.from({ length: 1000 }, () => "viewer"),
+      },
+    });
+    expectNoLeak(res, "many roles");
+    expectStatus(res, 400, "1000 roles");
+  });
+  await check("A", "createOrgUser with 192-char email -> 400 (not 500)", async () => {
+    const local = `adv${stamp}`.padEnd(180, "l");
+    const email = `${local}@example.com`;
+    if (email.length !== 192) fail(`test bug: email length ${email.length}`);
+    const res = await api("POST", `/orgs/${orgA}/users`, {
+      session: adminSession,
+      body: { email, password: USER_PASSWORD, displayName: "Adv long email", roles: ["viewer"] },
+    });
+    expectNoLeak(res, "long email");
+    expectStatus(res, 400, "192-char email");
+  });
+
+  // ================================================================ B. role x status x operation
+  // Expected table, derived from rbac.ts (viewer < auditor < lead_auditor < org_admin < system_admin),
+  // support.ts canAccessAudit and routes/audits.ts + routes/exports.ts:
+  //
+  //   op                      min role       completed audit                       allowed status
+  //   read workspace          viewer         same                                  200
+  //   PUT assessments         auditor        lead_auditor+ only (lock, 403|409)    200
+  //   PUT status (same value) lead_auditor   same                                  409 (no self transition)
+  //   POST notes              auditor        lead_auditor+ only (lock, 403|409)    201
+  //   PUT conclusion          lead_auditor   same                                  200
+  //   GET exports/csv         viewer         same                                  200
+  //
+  // In-org role below the minimum -> 403. Outsider (org_admin of client B) -> 404 on every audit-scoped route
+  // (existence of another client's audit must not be revealed). Current code already has a completed-audit
+  // lock (non-lead roles cannot write), so that rule is used as is.
+  const rank: Record<MatrixRole, number> = { viewer: 0, auditor: 1, lead_auditor: 2, org_admin: 3, outsider: -1 };
+  const minRank = { viewer: 0, auditor: 1, lead_auditor: 2 } as const;
+  type Op = { name: string; min: keyof typeof minRank; lockedOnCompleted: boolean; okStatus: number };
+  const ops: Op[] = [
+    { name: "read workspace", min: "viewer", lockedOnCompleted: false, okStatus: 200 },
+    { name: "PUT assessments", min: "auditor", lockedOnCompleted: true, okStatus: 200 },
+    { name: "PUT status (same)", min: "lead_auditor", lockedOnCompleted: false, okStatus: 409 },
+    { name: "POST notes", min: "auditor", lockedOnCompleted: true, okStatus: 201 },
+    { name: "PUT conclusion", min: "lead_auditor", lockedOnCompleted: false, okStatus: 200 },
+    { name: "export csv", min: "viewer", lockedOnCompleted: false, okStatus: 200 },
+  ];
+  const matrixAudits: Array<[string, number]> = [
+    ["draft", auditDraft],
+    ["in_progress", auditProg],
+    ["completed", auditDone],
+  ];
+  const matrixAssessment: Record<number, number> = {};
+  for (const [, id] of matrixAudits) {
+    matrixAssessment[id] = requirementOf(await getWorkspace(id), matrixReqCode).assessmentId;
+  }
+  const runOp = (op: Op, auditId: number, status: string, session: string, role: string): Promise<ApiResponse> => {
+    switch (op.name) {
+      case "read workspace":
+        return api("GET", `/audits/${auditId}/workspace`, { session });
+      case "PUT assessments":
+        return api("PUT", `/audits/${auditId}/assessments`, {
+          session,
+          body: { items: [{ requirementCode: matrixReqCode, scoreLabel: "1", commentText: `matrix ${role}` }] },
+        });
+      case "PUT status (same)":
+        return api("PUT", `/audits/${auditId}/status`, { session, body: { status } });
+      case "POST notes":
+        return api("POST", `/assessments/${matrixAssessment[auditId]}/notes`, {
+          session,
+          body: { noteText: `matrix note ${role}` },
+        });
+      case "PUT conclusion":
+        return api("PUT", `/audits/${auditId}/conclusion`, { session, body: { conclusionText: `matrix ${role}` } });
+      default:
+        return api("GET", `/audits/${auditId}/exports/csv?report=all`, { session });
+    }
+  };
+  for (const role of [...MATRIX_ROLES, "outsider"] as MatrixRole[]) {
+    for (const [status, auditId] of matrixAudits) {
+      for (const op of ops) {
+        let expected: number[];
+        let label: string;
+        if (role === "outsider") {
+          expected = [404];
+          label = "404";
+        } else if (rank[role] < minRank[op.min]) {
+          expected = [403];
+          label = "403";
+        } else if (op.lockedOnCompleted && status === "completed" && rank[role] < minRank.lead_auditor) {
+          expected = [403, 409];
+          label = "403|409 (locked)";
+        } else {
+          expected = [op.okStatus];
+          label = String(op.okStatus);
+        }
+        await check("B", `${role} x ${status} x ${op.name} -> ${label}`, async () => {
+          const res = await runOp(op, auditId, status, sessions[role], role);
+          expectNoLeak(res, op.name);
+          expectStatus(res, expected, op.name);
+        });
+      }
+    }
+  }
+  await check("B", "auditor completed->draft -> 403", async () => {
+    const res = await api("PUT", `/audits/${auditDone}/status`, {
+      session: sessions.auditor,
+      body: { status: "draft" },
+    });
+    expectStatus(res, 403, "auditor transition");
+  });
+  await check("B", "lead_auditor completed->draft (not an allowed transition) -> 409", async () => {
+    const res = await api("PUT", `/audits/${auditDone}/status`, {
+      session: sessions.lead_auditor,
+      body: { status: "draft" },
+    });
+    expectStatus(res, 409, "lead invalid transition");
+  });
+  await check("B", "lead_auditor draft->completed (skipping in_progress) -> 409", async () => {
+    const res = await api("PUT", `/audits/${auditDraft}/status`, {
+      session: sessions.lead_auditor,
+      body: { status: "completed" },
+    });
+    expectStatus(res, 409, "skip transition");
+  });
+  await check("B", "matrix audits kept their status", async () => {
+    for (const [status, id] of matrixAudits) {
+      const ws = await getWorkspace(id);
+      if (ws.audit.status !== status) fail(`audit ${id} is ${ws.audit.status}, expected ${status}`);
+    }
+  });
+
+  // ================================================================ D. state abuse
+  await check("D", "partial assessment update keeps comment and evidence", async () => {
+    const r = nextReq();
+    const first = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: {
+        items: [{ requirementCode: r.requirementCode, scoreLabel: "2", commentText: "keepC", evidenceText: "keepE" }],
+      },
+    });
+    expectOk(first, "seed write");
+    const second = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "3" }] },
+    });
+    expectOk(second, "partial write");
+    const after = requirementOf(await getWorkspace(auditWork), r.requirementCode);
+    if (after.scoreLabel !== "3") fail(`score is ${after.scoreLabel}`);
+    if (after.commentText !== "keepC" || after.evidenceText !== "keepE") {
+      fail(`comment/evidence became ${JSON.stringify(after.commentText)} / ${JSON.stringify(after.evidenceText)}`);
+    }
+  });
+  await check("D", "partial details update (no noteText) keeps noteText", async () => {
+    const first = await api("PUT", `/audits/${auditWork}/details`, {
+      session: adminSession,
+      body: { items: [{ fieldKey: detailKey, responseText: "r1", noteText: "n1" }] },
+    });
+    expectOk(first, "seed details");
+    const second = await api("PUT", `/audits/${auditWork}/details`, {
+      session: adminSession,
+      body: { items: [{ fieldKey: detailKey, responseText: "r2" }] },
+    });
+    expectOk(second, "partial details");
+    const row = (await getWorkspace(auditWork)).details.find((d) => d.field_key === detailKey);
+    if (row?.response_text !== "r2") fail(`response_text is ${JSON.stringify(row?.response_text)}`);
+    if (row?.note_text !== "n1") fail(`note_text became ${JSON.stringify(row?.note_text)}`);
+  });
+  await check("D", "conclusion PUT {} keeps existing text", async () => {
+    const first = await api("PUT", `/audits/${auditWork}/conclusion`, {
+      session: adminSession,
+      body: { conclusionText: "c1" },
+    });
+    expectOk(first, "seed conclusion");
+    const second = await api("PUT", `/audits/${auditWork}/conclusion`, { session: adminSession, body: {} });
+    expectOk(second, "empty conclusion body");
+    const res = await api("GET", `/audits/${auditWork}/conclusion`, { session: adminSession });
+    if (res.json?.conclusion_text !== "c1") fail(`conclusion became ${JSON.stringify(res.json?.conclusion_text)}`);
+  });
+
+  await check("D", "assessment baseUpdatedUTC stale -> 409 with conflicts, nothing written", async () => {
+    const r = nextReq();
+    const seed = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "occ0" }] },
+    });
+    expectOk(seed, "seed");
+    const base = requirementOf(await getWorkspace(auditWork), r.requirementCode).updatedAt;
+    if (!base) fail("workspace has no updatedAt");
+    const firstWrite = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: {
+        items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "occ1", baseUpdatedUTC: base }],
+      },
+    });
+    expectOk(firstWrite, "first write with fresh base");
+    const stale = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: {
+        items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "occ2", baseUpdatedUTC: base }],
+      },
+    });
+    const after = requirementOf(await getWorkspace(auditWork), r.requirementCode);
+    expectStatus(stale, 409, "stale base");
+    const conflicts = stale.json?.conflicts;
+    if (typeof stale.json?.error !== "string") fail("409 body has no error string");
+    if (!Array.isArray(conflicts) || conflicts.length !== 1) fail(`conflicts: ${JSON.stringify(conflicts)}`);
+    if (conflicts[0].requirementCode !== r.requirementCode) fail("conflict requirementCode mismatch");
+    if (conflicts[0].currentUpdatedUTC !== after.updatedAt) {
+      fail(`currentUpdatedUTC ${conflicts[0].currentUpdatedUTC} != stored ${after.updatedAt}`);
+    }
+    if (after.commentText !== "occ1") fail(`stored comment is ${after.commentText}`);
+  });
+  await check("D", "assessment stale base in a multi-item PUT writes nothing", async () => {
+    const r1 = nextReq();
+    const r2 = nextReq();
+    const ws = await getWorkspace(auditWork);
+    const base1 = requirementOf(ws, r1.requirementCode).updatedAt;
+    const bump = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: { items: [{ requirementCode: r1.requirementCode, scoreLabel: "1", commentText: "bumped" }] },
+    });
+    expectOk(bump, "bump");
+    const res = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: {
+        items: [
+          { requirementCode: r2.requirementCode, scoreLabel: "4", commentText: "should-not-land" },
+          { requirementCode: r1.requirementCode, scoreLabel: "1", commentText: "stale", baseUpdatedUTC: base1 },
+        ],
+      },
+    });
+    const after = await getWorkspace(auditWork);
+    expectStatus(res, 409, "mixed stale write");
+    if (requirementOf(after, r2.requirementCode).commentText === "should-not-land") fail("other item was written");
+  });
+  await check("D", "details baseUpdatedUTC stale -> 409 with conflicts echoing fieldKey", async () => {
+    const seed = await api("PUT", `/audits/${auditWork}/details`, {
+      session: adminSession,
+      body: { items: [{ fieldKey: detailKey2, responseText: "d0" }] },
+    });
+    expectOk(seed, "seed details");
+    // The contract: send back the row's `updatedAt` (ISO 8601 Z), not the raw DB column.
+    const base = (await getWorkspace(auditWork)).details.find((d) => d.field_key === detailKey2)?.updatedAt;
+    if (!base) fail("details row has no updatedAt");
+    const first = await api("PUT", `/audits/${auditWork}/details`, {
+      session: adminSession,
+      body: { items: [{ fieldKey: detailKey2, responseText: "d1", baseUpdatedUTC: base }] },
+    });
+    expectOk(first, "fresh base");
+    const stale = await api("PUT", `/audits/${auditWork}/details`, {
+      session: adminSession,
+      body: { items: [{ fieldKey: detailKey2, responseText: "d2", baseUpdatedUTC: base }] },
+    });
+    const row = (await getWorkspace(auditWork)).details.find((d) => d.field_key === detailKey2);
+    expectStatus(stale, 409, "stale details");
+    const conflicts = stale.json?.conflicts;
+    if (!Array.isArray(conflicts) || conflicts[0]?.fieldKey !== detailKey2)
+      fail(`conflicts: ${JSON.stringify(conflicts)}`);
+    if (!conflicts[0]?.currentUpdatedUTC) fail("conflict has no currentUpdatedUTC");
+    if (row?.response_text !== "d1") fail(`stored response is ${row?.response_text}`);
+  });
+  await check("D", "conclusion baseUpdatedUTC stale -> 409 with conflicts", async () => {
+    const seed = await api("PUT", `/audits/${auditWork}/conclusion`, {
+      session: adminSession,
+      body: { conclusionText: "k0" },
+    });
+    expectOk(seed, "seed");
+    const base = (await api("GET", `/audits/${auditWork}/conclusion`, { session: adminSession })).json?.updatedAt;
+    if (!base) fail("conclusion has no updatedAt");
+    const first = await api("PUT", `/audits/${auditWork}/conclusion`, {
+      session: adminSession,
+      body: { conclusionText: "k1", baseUpdatedUTC: base },
+    });
+    expectOk(first, "fresh base");
+    const stale = await api("PUT", `/audits/${auditWork}/conclusion`, {
+      session: adminSession,
+      body: { conclusionText: "k2", baseUpdatedUTC: base },
+    });
+    const now = await api("GET", `/audits/${auditWork}/conclusion`, { session: adminSession });
+    expectStatus(stale, 409, "stale conclusion");
+    const conflicts = stale.json?.conflicts;
+    if (!Array.isArray(conflicts) || !conflicts[0]?.currentUpdatedUTC) fail(`conflicts: ${JSON.stringify(conflicts)}`);
+    if (now.json?.conclusion_text !== "k1") fail(`stored conclusion is ${now.json?.conclusion_text}`);
+  });
+  await check("D", "omitting baseUpdatedUTC keeps last-write-wins", async () => {
+    const r = nextReq();
+    for (const text of ["lww1", "lww2"]) {
+      const res = await api("PUT", `/audits/${auditWork}/assessments`, {
+        session: adminSession,
+        body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: text }] },
+      });
+      expectOk(res, `write ${text}`);
+    }
+    if (requirementOf(await getWorkspace(auditWork), r.requirementCode).commentText !== "lww2") fail("last write lost");
+  });
+
+  await check("D", "20 concurrent PUTs on one requirement: 2xx|409, one value wins, history consistent", async () => {
+    const r = nextReq();
+    const seed = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "race-seed" }] },
+    });
+    expectOk(seed, "seed");
+    const before = (await historyOf(r.assessmentId)).events.filter((e) => e.event_type === "comment_changed").length;
+    const values = Array.from({ length: 20 }, (_, i) => `race-${i}-${stamp}`);
+    const responses = await Promise.all(
+      values.map((commentText) =>
+        api("PUT", `/audits/${auditWork}/assessments`, {
+          session: adminSession,
+          body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText }] },
+        }),
+      ),
+    );
+    const bad = responses.filter((res) => !(res.status === 200 || res.status === 409));
+    if (bad.length) fail(`unexpected statuses: ${bad.map(describe).join(" ; ")}`);
+    const okCount = responses.filter((res) => res.status === 200).length;
+    const final = requirementOf(await getWorkspace(auditWork), r.requirementCode).commentText;
+    if (!values.includes(String(final))) fail(`final value ${JSON.stringify(final)} was never sent`);
+    const after = (await historyOf(r.assessmentId)).events.filter((e) => e.event_type === "comment_changed").length;
+    if (after - before !== okCount) fail(`comment_changed events +${after - before} but ${okCount} writes succeeded`);
+  });
+
+  await check("D", "2 parallel PUT status completed: no 500, exactly one status event", async () => {
+    const countEvents = async () =>
+      (await getWorkspace(auditRace)).auditEvents.filter(
+        (e) => e.event_type === "status_changed" && JSON.stringify(e.new_value_json).includes("completed"),
+      ).length;
+    const before = await countEvents();
+    const responses = await Promise.all(
+      [0, 1].map(() =>
+        api("PUT", `/audits/${auditRace}/status`, { session: adminSession, body: { status: "completed" } }),
+      ),
+    );
+    if (responses.some((res) => res.status >= 500)) fail(`5xx: ${responses.map(describe).join(" ; ")}`);
+    const codes = responses.map((res) => res.status).sort();
+    if (!(codes[0] === 200 && (codes[1] === 409 || codes[1] === 200))) fail(`statuses ${codes.join(",")}`);
+    const after = await countEvents();
+    if (after - before !== 1) fail(`status events +${after - before}`);
+  });
+
+  await check("D", "scope-targets 'updated' equals rows changed", async () => {
+    const res = await api("PUT", `/audits/${auditWork}/scope-targets`, {
+      session: adminSession,
+      body: {
+        items: [
+          { processCode: processCodes[0], certGoalLevel: 2, scopeCode: "IN_SCOPE" },
+          { processCode: processCodes[1], certGoalLevel: 4, scopeCode: "IN_SCOPE" },
+        ],
+      },
+    });
+    expectOk(res, "scope update");
+    if (res.json?.updated !== 2) fail(`updated = ${res.json?.updated}`);
+  });
+  await check("D", "scope-targets with one unknown code -> whole request 400, nothing written", async () => {
+    const res = await api("PUT", `/audits/${auditWork}/scope-targets`, {
+      session: adminSession,
+      body: {
+        items: [
+          { processCode: processCodes[2], certGoalLevel: 5, scopeCode: "IN_SCOPE" },
+          { processCode: `NOPE-${stamp}`, certGoalLevel: 1, scopeCode: "IN_SCOPE" },
+        ],
+      },
+    });
+    const group = (await getWorkspace(auditWork)).groupedProcesses.find((g) => g.processCode === processCodes[2]);
+    expectStatus(res, 400, "mixed scope update");
+    if (Number(group?.certGoalLevel) === 5) fail("valid item was written despite the unknown code");
+  });
+
+  {
+    let logoutSession = "";
+    await check("D", "logged-out cookie: writes -> 401, refresh -> 401", async () => {
+      logoutSession = await login(emailFor("a.logout"), USER_PASSWORD);
+      const r = nextReq();
+      const before = await api("PUT", `/audits/${auditWork}/assessments`, {
+        session: logoutSession,
+        body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "pre-logout" }] },
+      });
+      expectOk(before, "write before logout");
+      const out = await api("POST", "/auth/logout", { session: logoutSession });
+      expectOk(out, "logout");
+      const write = await api("PUT", `/audits/${auditWork}/assessments`, {
+        session: logoutSession,
+        body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "post-logout" }] },
+      });
+      expectStatus(write, 401, "write after logout");
+      const note = await api("POST", `/assessments/${r.assessmentId}/notes`, {
+        session: logoutSession,
+        body: { noteText: "post-logout" },
+      });
+      expectStatus(note, 401, "note after logout");
+      const refresh = await api("POST", "/auth/refresh", { session: logoutSession });
+      expectStatus(refresh, 401, "refresh after logout");
+    });
+    void logoutUserId;
+  }
+
+  await check("D", "session JWT carries authTime, unchanged by refresh, exp within authTime + max age", async () => {
+    const before = jwtPayload(adminSession);
+    const refresh = await api("POST", "/auth/refresh", { session: adminSession });
+    expectOk(refresh, "refresh");
+    const refreshed = sessionFrom(refresh.headers) || fail("refresh set no cookie");
+    adminSession = refreshed;
+    const after = jwtPayload(refreshed);
+    if (typeof before.authTime !== "number") fail(`login token has no numeric authTime: ${JSON.stringify(before)}`);
+    if (after.authTime !== before.authTime) fail(`authTime changed ${before.authTime} -> ${after.authTime}`);
+    if (Number(after.exp) > Number(after.authTime) + SESSION_MAX_AGE_SEC)
+      fail("refreshed exp beyond absolute lifetime");
+  });
+
+  // ================================================================ E. authentication / authorization
+  const anyReq = allRequirements(await getWorkspace(auditProg))[0];
+  const pdfForE = await api("POST", `/audits/${auditProg}/exports/pdf`, { session: adminSession });
+  const exportIdForE = pdfForE.status === 201 ? Number(pdfForE.json.id) : 999_999;
+  type Route = { method: string; path: string; body?: unknown };
+  // Every authenticated route in docs/api-surface.md. Public by design: /health, /ready, /auth/login,
+  // /openapi.json and /docs (public outside production). /auth/logout is idempotent and only clears a cookie.
+  const routes: Route[] = [
+    { method: "POST", path: "/auth/refresh" },
+    { method: "GET", path: "/me" },
+    { method: "GET", path: "/clients" },
+    { method: "POST", path: "/clients", body: {} },
+    { method: "GET", path: "/roles" },
+    { method: "GET", path: `/orgs/${orgA}/users` },
+    { method: "POST", path: `/orgs/${orgA}/users`, body: {} },
+    { method: "PUT", path: `/orgs/${orgA}/users/${userIds.A.viewer}/roles`, body: {} },
+    { method: "GET", path: `/orgs/${orgA}/audits` },
+    { method: "POST", path: `/orgs/${orgA}/audits`, body: {} },
+    { method: "PUT", path: `/audits/${auditProg}/status`, body: {} },
+    { method: "GET", path: `/audits/${auditProg}/workspace` },
+    { method: "PUT", path: `/audits/${auditProg}/scope-targets`, body: {} },
+    { method: "PUT", path: `/audits/${auditProg}/assessments`, body: {} },
+    { method: "POST", path: `/assessments/${anyReq.assessmentId}/notes`, body: {} },
+    { method: "GET", path: `/assessments/${anyReq.assessmentId}/history` },
+    { method: "POST", path: `/assessments/${anyReq.assessmentId}/archive`, body: {} },
+    { method: "POST", path: `/assessments/${anyReq.assessmentId}/restore`, body: {} },
+    { method: "GET", path: `/audits/${auditProg}/exports` },
+    { method: "POST", path: `/audits/${auditProg}/exports/pdf`, body: {} },
+    { method: "GET", path: `/audits/${auditProg}/exports/${exportIdForE}/download` },
+    { method: "GET", path: `/audits/${auditProg}/exports/csv?report=all` },
+    { method: "GET", path: `/orgs/${orgA}/exports/csv?report=trends` },
+    { method: "GET", path: `/audits/${auditProg}/details` },
+    { method: "PUT", path: `/audits/${auditProg}/details`, body: {} },
+    { method: "GET", path: `/audits/${auditProg}/conclusion` },
+    { method: "PUT", path: `/audits/${auditProg}/conclusion`, body: {} },
+    { method: "GET", path: `/audits/${auditProg}/results/all` },
+    { method: "GET", path: `/audits/${auditProg}/results/certification` },
+    { method: "GET", path: `/audits/${auditProg}/results/gaps` },
+    { method: "GET", path: `/orgs/${orgA}/trends` },
+  ];
+
+  const adminToken = tokenOf(adminSession);
+  const [h64, p64, sig] = adminToken.split(".");
+  const flipAt = Math.floor((sig?.length ?? 2) / 2);
+  const flipped = `${sig?.slice(0, flipAt)}${sig?.[flipAt] === "A" ? "B" : "A"}${sig?.slice(flipAt + 1)}`;
+  const adminClaims = JSON.parse(b64urlDecode(p64 ?? "")) as Record<string, unknown>;
+  const forgedTokens: Array<[string, string]> = [
+    ["tampered signature", cookieOf(`${h64}.${p64}.${flipped}`)],
+    [
+      "alg=none",
+      cookieOf(
+        `${b64urlEncode(JSON.stringify({ alg: "none", typ: "JWT" }))}.${b64urlEncode(
+          JSON.stringify({ ...adminClaims, exp: Math.floor(Date.now() / 1000) + 900 }),
+        )}.`,
+      ),
+    ],
+    [
+      "sub swapped, old signature",
+      cookieOf(`${h64}.${b64urlEncode(JSON.stringify({ ...adminClaims, sub: String(userIds.A.viewer) }))}.${sig}`),
+    ],
+  ];
+
+  for (const route of routes) {
+    const label = `${route.method} ${route.path.replace(/\d+/g, ":id")}`;
+    await check("E", `anonymous ${label} -> 401`, async () => {
+      const res = await api(route.method, route.path, { body: route.body });
+      expectStatus(res, 401, "anonymous");
+    });
+    for (const [what, cookie] of forgedTokens) {
+      await check("E", `${what} ${label} -> 401`, async () => {
+        const res = await api(route.method, route.path, { session: cookie, body: route.body });
+        expectStatus(res, 401, what);
+      });
+    }
+    if (route.method !== "GET") {
+      await check("E", `missing x-audit-fitsm ${label} -> 403 with nosniff + CSP`, async () => {
+        const res = await api(route.method, route.path, { session: adminSession, body: route.body, csrf: false });
+        expectStatus(res, 403, "csrf");
+        if (res.headers.get("x-content-type-options") !== "nosniff") fail("403 lacks x-content-type-options: nosniff");
+        if (!res.headers.get("content-security-policy")) fail("403 lacks content-security-policy");
+      });
+    }
+  }
+  await check("E", "missing x-audit-fitsm POST /auth/login -> 403 with nosniff + CSP", async () => {
+    const res = await api("POST", "/auth/login", { body: { email: adminEmail, password: "x" }, csrf: false });
+    expectStatus(res, 403, "csrf login");
+    if (res.headers.get("x-content-type-options") !== "nosniff") fail("403 lacks x-content-type-options: nosniff");
+    if (!res.headers.get("content-security-policy")) fail("403 lacks content-security-policy");
+  });
+  await check("E", "deactivated/archived user's session -> 401", async () => {
+    skip("no API endpoint deactivates or archives a user (users.is_active / archived_UTC are not reachable)");
+  });
+
+  // IDOR: org_admin of A against client B.
+  const oaA = sessions.org_admin;
+  const bUsersBefore = await api("GET", `/orgs/${orgB}/users`, { session: adminSession });
+  const orgLevel = [403, 404];
+  const idorCases: Array<[string, () => Promise<ApiResponse>, number[]]> = [
+    ["GET /orgs/B/users", () => api("GET", `/orgs/${orgB}/users`, { session: oaA }), orgLevel],
+    [
+      "POST /orgs/B/users",
+      () =>
+        api("POST", `/orgs/${orgB}/users`, {
+          session: oaA,
+          body: { email: emailFor("idor.new"), password: USER_PASSWORD, displayName: "Adv idor", roles: ["viewer"] },
+        }),
+      orgLevel,
+    ],
+    [
+      "PUT /orgs/B/users/:id/roles",
+      () =>
+        api("PUT", `/orgs/${orgB}/users/${userIds.B.viewer}/roles`, { session: oaA, body: { roles: ["org_admin"] } }),
+      orgLevel,
+    ],
+    ["GET /orgs/B/audits", () => api("GET", `/orgs/${orgB}/audits`, { session: oaA }), orgLevel],
+    ["GET /orgs/B/trends", () => api("GET", `/orgs/${orgB}/trends`, { session: oaA }), orgLevel],
+    [
+      "GET /orgs/B/exports/csv",
+      () => api("GET", `/orgs/${orgB}/exports/csv?report=trends`, { session: oaA }),
+      orgLevel,
+    ],
+    ["GET B workspace", () => api("GET", `/audits/${auditB}/workspace`, { session: oaA }), [404]],
+    [
+      "PUT B assessments",
+      () =>
+        api("PUT", `/audits/${auditB}/assessments`, {
+          session: oaA,
+          body: { items: [{ requirementCode: bReqCode, scoreLabel: "5", commentText: "idor" }] },
+        }),
+      [404],
+    ],
+    ["GET B assessment history", () => api("GET", `/assessments/${bAssessmentId}/history`, { session: oaA }), [404]],
+    [
+      "POST B assessment note",
+      () => api("POST", `/assessments/${bAssessmentId}/notes`, { session: oaA, body: { noteText: "idor" } }),
+      [404],
+    ],
+    ["POST B assessment archive", () => api("POST", `/assessments/${bAssessmentId}/archive`, { session: oaA }), [404]],
+    ["GET B details", () => api("GET", `/audits/${auditB}/details`, { session: oaA }), [404]],
+    ["GET B exports list", () => api("GET", `/audits/${auditB}/exports`, { session: oaA }), [404]],
+    ["GET B exports csv", () => api("GET", `/audits/${auditB}/exports/csv?report=all`, { session: oaA }), [404]],
+    ["POST B exports pdf", () => api("POST", `/audits/${auditB}/exports/pdf`, { session: oaA }), [404]],
+    ["GET B results/all", () => api("GET", `/audits/${auditB}/results/all`, { session: oaA }), [404]],
+  ];
+  for (const [name, call, expected] of idorCases) {
+    await check("E", `IDOR org_admin(A) ${name} -> ${expected.join("|")}`, async () => {
+      expectStatus(await call(), expected, name);
+    });
+  }
+  await check("E", "IDOR left client B unchanged (users, roles, assessment)", async () => {
+    const after = await api("GET", `/orgs/${orgB}/users`, { session: adminSession });
+    if (JSON.stringify(after.json) !== JSON.stringify(bUsersBefore.json)) fail("client B user list/roles changed");
+    const req = requirementOf(await getWorkspace(auditB), bReqCode);
+    if (req.commentText === "idor") fail("B assessment was written");
+  });
+
+  await check("E", "takeover: org_admin(A) PUT roles on an unassigned user -> 404, not attached to A", async () => {
+    const res = await api("PUT", `/orgs/${orgA}/users/${unassignedUserId}/roles`, {
+      session: oaA,
+      body: { roles: ["viewer"] },
+    });
+    const members = await api("GET", `/orgs/${orgA}/users`, { session: adminSession });
+    const attached = (members.json as Array<{ id: number }>).some((u) => Number(u.id) === unassignedUserId);
+    expectStatus(res, 404, "unassigned user");
+    if (attached) fail("unassigned user became a member of A");
+  });
+  await check("E", "takeover: org_admin(A) PUT roles on the system admin -> 403|404, unchanged", async () => {
+    const before = await api("GET", "/me", { session: adminSession });
+    const res = await api("PUT", `/orgs/${orgA}/users/${adminId}/roles`, { session: oaA, body: { roles: ["viewer"] } });
+    const after = await api("GET", "/me", { session: adminSession });
+    expectStatus(res, [403, 404], "system admin");
+    if (JSON.stringify(after.json?.orgRoles) !== JSON.stringify(before.json?.orgRoles))
+      fail("system admin roles changed");
+  });
+
+  await check("E", "email enumeration: conflicts look identical (B member, case variant, system admin)", async () => {
+    const attempt = (email: string) =>
+      api("POST", `/orgs/${orgA}/users`, {
+        session: oaA,
+        body: { email, password: USER_PASSWORD, displayName: "Adv enum", roles: ["viewer"] },
+      });
+    const bMember = await attempt(emailFor("b.auditor"));
+    const caseVariant = await attempt(emailFor("b.auditor").toUpperCase());
+    const sysAdmin = await attempt(adminEmail);
+    const shape = (res: ApiResponse) => `${res.status} ${JSON.stringify(res.json?.error ?? null)}`;
+    const shapes = [shape(bMember), shape(caseVariant), shape(sysAdmin)];
+    if (new Set(shapes).size !== 1) fail(`responses differ: ${shapes.join(" | ")}`);
+    if (bMember.status < 400) fail(`conflict was accepted: ${shapes[0]}`);
+  });
+
+  await check("E", "creating an audit in an archived client -> 4xx", async () => {
+    skip("no API endpoint archives a client (organizations.archived_UTC is not reachable)");
+  });
+
+  const cacheTargets: Array<[string, string]> = [
+    ["/me", "/me"],
+    ["/clients", "/clients"],
+    ["/roles", "/roles"],
+    ["/orgs/:id/users", `/orgs/${orgA}/users`],
+    ["/orgs/:id/audits", `/orgs/${orgA}/audits`],
+    ["workspace", `/audits/${auditProg}/workspace`],
+    ["details", `/audits/${auditProg}/details`],
+    ["conclusion", `/audits/${auditProg}/conclusion`],
+    ["history", `/assessments/${anyReq.assessmentId}/history`],
+    ["results/all", `/audits/${auditProg}/results/all`],
+    ["trends", `/orgs/${orgA}/trends`],
+    ["exports list", `/audits/${auditProg}/exports`],
+    ["audit csv", `/audits/${auditProg}/exports/csv?report=all`],
+    ["org csv", `/orgs/${orgA}/exports/csv?report=trends`],
+    ["pdf download", `/audits/${auditProg}/exports/${exportIdForE}/download`],
+  ];
+  for (const [name, path] of cacheTargets) {
+    await check("E", `cache-control no-store on authenticated ${name}`, async () => {
+      const res = await api("GET", path, { session: adminSession });
+      expectOk(res, name);
+      const cc = res.headers.get("cache-control") ?? "";
+      if (!cc.includes("no-store")) fail(`cache-control is ${JSON.stringify(cc)}`);
+    });
+  }
+  await check("E", "cache-control no-store on POST pdf export response", async () => {
+    if (pdfForE.status !== 201) fail(`pdf export failed: ${describe(pdfForE)}`);
+    const cc = pdfForE.headers.get("cache-control") ?? "";
+    if (!cc.includes("no-store")) fail(`cache-control is ${JSON.stringify(cc)}`);
+  });
+
+  // ================================================================ F. resource abuse (last)
+  await check("F", "OPTIONS preflight carries x-content-type-options: nosniff", async () => {
+    const res = await api("OPTIONS", "/clients", {
+      headers: {
+        origin: "http://127.0.0.1:1260",
+        "access-control-request-method": "POST",
+        "access-control-request-headers": "content-type,x-audit-fitsm",
+      },
+    });
+    if (res.status >= 400) fail(`preflight failed: ${describe(res)}`);
+    if (res.headers.get("x-content-type-options") !== "nosniff") fail("preflight lacks nosniff");
+  });
+
+  await check("F", "PDF export spam (15 rapid) -> at least one 429, no 5xx", async () => {
+    const statuses: number[] = [];
+    for (let i = 0; i < 15; i += 1) {
+      const res = await api("POST", `/audits/${auditPdf}/exports/pdf`, {
+        session: sessions.auditor,
+        timeoutMs: 60_000,
+      });
+      statuses.push(res.status);
+    }
+    if (statuses.some((s) => s >= 500)) fail(`5xx among ${statuses.join(",")}`);
+    if (!statuses.includes(429)) fail(`no 429 in ${statuses.join(",")}`);
+  });
+  await check("F", "stored PDFs per audit stay bounded (<= 10)", async () => {
+    const res = await api("GET", `/audits/${auditPdf}/exports`, { session: adminSession });
+    expectOk(res, "exports list");
+    const count = Array.isArray(res.json) ? res.json.length : -1;
+    if (count > 10 || count < 0) fail(`${count} stored PDFs`);
+  });
+
+  await check("F", "login flood on a throwaway email -> 429 with retry-after, nosniff, CSP", async () => {
+    if (skipLoginFlood) skip("ADVERSARIAL_SKIP_LOGIN_FLOOD=1");
+    const email = emailFor("flood");
+    let limited: ApiResponse | null = null;
+    let attempts = 0;
+    for (let i = 0; i < 31 && !limited; i += 1) {
+      attempts += 1;
+      const res = await api("POST", "/auth/login", { body: { email, password: `wrong-${i}` } });
+      if (res.status === 429) limited = res;
+      else if (res.status !== 401) fail(`attempt ${attempts}: ${describe(res)}`);
+    }
+    if (!limited) fail(`no 429 after ${attempts} failed logins`);
+    const res = limited as ApiResponse;
+    if (!res.headers.get("retry-after")) fail("429 lacks retry-after");
+    if (res.headers.get("x-content-type-options") !== "nosniff") fail("429 lacks nosniff");
+    if (!res.headers.get("content-security-policy")) fail("429 lacks content-security-policy");
+  });
+
+  let floodLimited: ApiResponse | null = null;
+  await check("F", "general request flood (310 GET /health in 1 min) -> 429 with retry-after", async () => {
+    // Defaults (config.ts): 300 requests per IP+method+route per 60 s, 1200 per IP overall.
+    const total = 310;
+    const statuses: number[] = [];
+    for (let i = 0; i < total && !floodLimited; i += 50) {
+      const batch = await Promise.all(
+        Array.from({ length: Math.min(50, total - i) }, () => api("GET", "/health", { timeoutMs: 30_000 })),
+      );
+      for (const res of batch) {
+        statuses.push(res.status);
+        if (res.status === 429 && !floodLimited) floodLimited = res;
+      }
+    }
+    if (statuses.some((s) => s >= 500)) fail("5xx during flood");
+    if (!floodLimited) fail(`no 429 after ${statuses.length} requests`);
+    if (!(floodLimited as ApiResponse).headers.get("retry-after")) fail("429 lacks retry-after");
+  });
+  await check("F", "general-limiter 429 carries nosniff + CSP", async () => {
+    if (!floodLimited) fail("flood produced no 429 to inspect");
+    const res = floodLimited as ApiResponse;
+    if (res.headers.get("x-content-type-options") !== "nosniff") fail("429 lacks nosniff");
+    if (!res.headers.get("content-security-policy")) fail("429 lacks content-security-policy");
+  });
+};
+
+const printSummary = (): void => {
+  const cats: Category[] = ["A", "B", "D", "E", "F"];
+  console.log("");
+  for (const r of results) {
+    const tag = r.outcome === "PASS" ? "PASS" : r.outcome === "SKIP" ? "SKIP" : "FAIL";
+    console.log(`${tag} [${r.category}] ${r.name}${r.detail ? `\n       -> ${r.detail}` : ""}`);
+  }
+  console.log("");
+  console.log("Category | Pass | Fail | Skip");
+  console.log("---------|------|------|-----");
+  for (const cat of cats) {
+    const of = (o: Outcome) => results.filter((r) => r.category === cat && r.outcome === o).length;
+    console.log(
+      `${cat.padEnd(8)} | ${String(of("PASS")).padStart(4)} | ${String(of("FAIL")).padStart(4)} | ${String(
+        of("SKIP"),
+      ).padStart(4)}`,
+    );
+  }
+  const totals = (o: Outcome) => results.filter((r) => r.outcome === o).length;
+  console.log(
+    `Total    | ${String(totals("PASS")).padStart(4)} | ${String(totals("FAIL")).padStart(4)} | ${String(
+      totals("SKIP"),
+    ).padStart(4)}`,
+  );
+  console.log(`[adversarial] ${stampNow()} UTC done`);
+};
+
+let fatal = "";
+try {
+  await main();
+} catch (error) {
+  fatal = error instanceof Error ? `${error.message}` : String(error);
+  console.error(`[adversarial] setup or suite aborted: ${fatal}`);
+}
+printSummary();
+process.exit(fatal || results.some((r) => r.outcome === "FAIL") ? 1 : 0);
+
+export {};

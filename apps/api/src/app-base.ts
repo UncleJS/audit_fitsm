@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 UncleJS
 import { jwt } from "@elysiajs/jwt";
-import Elysia from "elysia";
+import Elysia, { ParseError } from "elysia";
 import { checkRequestRateLimit, normalizeRoutePath, setRateLimitMaxBuckets } from "./rate-limit";
+import { authTimeOf, isPastSessionMaxAge } from "./session-lifetime";
 import type { AuthPayload, RowDataPacket } from "./support";
 import {
   anonymousSession,
@@ -14,11 +15,13 @@ import {
   db,
   getContentSecurityPolicy,
   hasTokenVersionColumn,
+  invalidRequestPayload,
   isDuplicateKeyError,
   openApiDoc,
   readSessionCookie,
   unauthorized,
 } from "./support";
+import { contentLengthExceeds, invalidIdParams, PayloadTooLargeError, readBodyTextWithLimit } from "./validation";
 
 const SWAGGER_UI_VERSION = "5.17.14";
 
@@ -29,14 +32,33 @@ const docsArePublic = (): boolean => process.env.NODE_ENV === "development" || p
 
 type HeaderSet = { headers: Record<string, string | number> };
 
-const applySecurityHeaders = (set: HeaderSet, request: Request): void => {
+/** Paths whose responses may be cached (public, non-personal). Everything else is `no-store`. */
+const CACHEABLE_PATHS = new Set(["/health"]);
+
+const pathnameOf = (request: Request): string => {
+  try {
+    return new URL(request.url).pathname;
+  } catch {
+    return "?";
+  }
+};
+
+export const applySecurityHeaders = (set: HeaderSet, request: Request): void => {
   applyCorsHeaders(set, request);
   set.headers["x-content-type-options"] = "nosniff";
   set.headers["x-frame-options"] = "DENY";
   set.headers["referrer-policy"] = "same-origin";
   set.headers["x-permitted-cross-domain-policies"] = "none";
   set.headers["content-security-policy"] = getContentSecurityPolicy(request);
+  set.headers["cross-origin-resource-policy"] = "same-origin";
+  set.headers["cross-origin-opener-policy"] = "same-origin";
+  // Authenticated data, downloads and error bodies must never land in a shared or browser cache.
+  if (!CACHEABLE_PATHS.has(pathnameOf(request)) && set.headers["cache-control"] === undefined) {
+    set.headers["cache-control"] = "no-store";
+  }
 };
+
+const payloadTooLarge = { error: "Payload too large" };
 
 const errorCodeOf = (error: unknown): { code?: string; errno?: number } =>
   error && typeof error === "object" ? (error as { code?: string; errno?: number }) : {};
@@ -61,7 +83,8 @@ export const createAppBase = () => {
       }),
     )
     .onRequest(({ set, request, server }) => {
-      applyCorsHeaders(set, request);
+      // Early returns below skip onAfterHandle, so the security headers are applied up front.
+      applySecurityHeaders(set, request);
 
       if (request.method === "OPTIONS") {
         set.status = 204;
@@ -79,11 +102,43 @@ export const createAppBase = () => {
         return { error: "Rate limit exceeded" };
       }
 
+      // Declared oversized bodies are refused before anything reads them. Bodies without a Content-Length are
+      // capped while they are read (onParse); Bun's own maxRequestBodySize is only a higher backstop.
+      if (contentLengthExceeds(request.headers.get("content-length"), config.maxRequestBodyBytes)) {
+        set.status = 413;
+        // The body is still unread on the socket; reusing the connection would stall the client's next request.
+        set.headers.connection = "close";
+        return payloadTooLarge;
+      }
+
       // CSRF guard: the session lives in a cookie, so every state-changing request (including login,
       // logout and refresh) must carry a custom header that a cross-site form or image cannot set.
       if (!SAFE_METHODS.has(method) && request.headers.get("x-audit-fitsm") !== "1") {
         set.status = 403;
         return { error: "Forbidden" };
+      }
+    })
+    .onParse(async ({ request, contentType }) => {
+      // Requests with only a Content-Length were size-checked in onRequest; the default parsers handle them.
+      // A Transfer-Encoding header means the declared length cannot be trusted, so those are capped here too.
+      const declaredOnly = request.headers.has("content-length") && !request.headers.has("transfer-encoding");
+      if (declaredOnly || !request.body) return;
+      const text = await readBodyTextWithLimit(request.body, config.maxRequestBodyBytes);
+      if (/^application\/(?:[\w.+-]+\+)?json/i.test(contentType ?? "")) {
+        if (!text.trim()) return {};
+        try {
+          return JSON.parse(text);
+        } catch {
+          throw new ParseError();
+        }
+      }
+      return text;
+    })
+    .onBeforeHandle(({ params, set }) => {
+      // Every numeric path ID must be a positive safe integer; anything else is a client error, not a 500.
+      if (invalidIdParams(params as Record<string, unknown>).length) {
+        set.status = 400;
+        return invalidRequestPayload;
       }
     })
     .onAfterHandle(({ set, request }) => {
@@ -92,6 +147,15 @@ export const createAppBase = () => {
     .onError(({ code, error, set, request }) => {
       applySecurityHeaders(set, request);
 
+      // Errors thrown while parsing reach here wrapped in Elysia's ParseError, with the original as `cause`.
+      if (
+        error instanceof PayloadTooLargeError ||
+        (error as { cause?: unknown })?.cause instanceof PayloadTooLargeError
+      ) {
+        set.status = 413;
+        set.headers.connection = "close";
+        return payloadTooLarge;
+      }
       if (code === "NOT_FOUND") {
         set.status = 404;
         return { error: "Not found" };
@@ -113,13 +177,7 @@ export const createAppBase = () => {
         return { error: "Request failed" };
       }
 
-      const pathname = (() => {
-        try {
-          return new URL(request.url).pathname;
-        } catch {
-          return "?";
-        }
-      })();
+      const pathname = pathnameOf(request);
       console.error(`[api] ${new Date().toISOString()} unhandled error on ${request.method} ${pathname}`, error);
       set.status = 500;
       return { error: "Internal server error" };
@@ -138,6 +196,13 @@ export const createAppBase = () => {
 
       const exp = Number(claims.exp ?? 0);
       if (!Number.isFinite(exp) || exp <= 0 || Date.now() >= exp * 1000) {
+        return anonymousSession;
+      }
+
+      // Absolute lifetime: a token past authTime + SESSION_MAX_AGE_SEC is dead even if its exp is later.
+      // Legacy tokens without authTime stay valid until their own exp, but /auth/refresh will not renew them.
+      const authTime = authTimeOf(claims);
+      if (authTime !== null && isPastSessionMaxAge(Math.floor(Date.now() / 1000), authTime, config.sessionMaxAgeSec)) {
         return anonymousSession;
       }
 
@@ -199,6 +264,7 @@ export const createAppBase = () => {
         } satisfies AuthPayload,
         authVia: "cookie" as const,
         sessionExp: exp,
+        sessionAuthTime: authTime,
       };
     })
     .options("/*", ({ set, request }) => {

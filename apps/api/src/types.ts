@@ -15,6 +15,8 @@ export type SessionAuth = {
   authVia: AuthVia | null;
   /** JWT `exp` (seconds since epoch) of the current session, or null when anonymous. */
   sessionExp: number | null;
+  /** `authTime` claim (seconds since epoch, set at login), or null for anonymous/legacy tokens. */
+  sessionAuthTime: number | null;
 };
 
 export type RateLimitResult = {

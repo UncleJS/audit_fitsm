@@ -2,6 +2,7 @@
 // Copyright (C) 2026 UncleJS
 import type { AppBase } from "../app-base";
 import { checkLoginEmailRateLimit, checkLoginIpRateLimit, recordLoginSuccess } from "../rate-limit";
+import { epochSecToIso, nextTokenExpiry, sessionHardExpirySec } from "../session-lifetime";
 import type { AuthPayload, RowDataPacket } from "../support";
 import {
   buildOrgRoles,
@@ -28,17 +29,34 @@ const rateLimited = (set: { status?: number | string; headers: Record<string, st
 
 type SignFn = (payload: Record<string, string | number | Record<string, string[]>>) => Promise<string>;
 
-const signSession = async (sign: SignFn, auth: AuthPayload): Promise<{ token: string; expiresInSec: number }> => {
+/**
+ * Signs a session token. `authTime` (epoch seconds of the original login) is carried unchanged through every
+ * refresh, and `exp` never exceeds authTime + SESSION_MAX_AGE_SEC. Returns null once that lifetime is over.
+ */
+const signSession = async (
+  sign: SignFn,
+  auth: AuthPayload,
+  authTime: number,
+): Promise<{ token: string; expiresInSec: number } | null> => {
   const nowSec = Math.floor(Date.now() / 1000);
+  const expiry = nextTokenExpiry(nowSec, authTime, config.jwtTtlSec, config.sessionMaxAgeSec);
+  if (!expiry) return null;
   const token = await sign({
     sub: String(auth.sub),
     email: auth.email,
     name: auth.name,
     orgRoles: auth.orgRoles,
     tokenVersion: auth.tokenVersion,
-    exp: nowSec + config.jwtTtlSec,
+    authTime,
+    exp: expiry.exp,
   });
-  return { token, expiresInSec: config.jwtTtlSec };
+  return { token, expiresInSec: expiry.expiresInSec };
+};
+
+const sessionEnded = (set: { status?: number | string; headers: Record<string, string | number> }) => {
+  set.status = 401;
+  set.headers["set-cookie"] = clearSessionCookieHeader();
+  return unauthorized;
 };
 
 export const registerAuthRoutes = (app: AppBase): AppBase =>
@@ -100,30 +118,42 @@ export const registerAuthRoutes = (app: AppBase): AppBase =>
         [user.id],
       );
 
-      const { token, expiresInSec } = await signSession(jwt.sign as unknown as SignFn, {
-        sub: Number(user.id),
-        email: String(user.email ?? ""),
-        name: String(user.display_name ?? ""),
-        orgRoles: buildOrgRoles(roleRows),
-        tokenVersion: Number(user.token_version ?? 1),
-      });
+      const signed = await signSession(
+        jwt.sign as unknown as SignFn,
+        {
+          sub: Number(user.id),
+          email: String(user.email ?? ""),
+          name: String(user.display_name ?? ""),
+          orgRoles: buildOrgRoles(roleRows),
+          tokenVersion: Number(user.token_version ?? 1),
+        },
+        Math.floor(Date.now() / 1000),
+      );
+      if (!signed) {
+        // Only possible with a non-positive max age; fail closed.
+        return sessionEnded(set);
+      }
+      const { token, expiresInSec } = signed;
 
       await db.execute("UPDATE users SET last_login_UTC = UTC_TIMESTAMP(3) WHERE id = ?", [user.id]);
 
       set.headers["set-cookie"] = sessionCookieHeader(token, expiresInSec);
       return { ok: true, expiresInSec };
     })
-    .post("/auth/refresh", async ({ auth, set, jwt }) => {
-      if (!auth) {
-        set.status = 401;
-        set.headers["set-cookie"] = clearSessionCookieHeader();
-        return unauthorized;
+    .post("/auth/refresh", async ({ auth, sessionAuthTime, set, jwt }) => {
+      // Tokens without authTime (issued before the absolute lifetime existed) are not renewed: the user signs
+      // in again once the current token expires.
+      if (!auth || sessionAuthTime === null) {
+        return sessionEnded(set);
       }
 
       // `auth` was rebuilt from the database by the session derive, so roles and token version are current.
-      const { token, expiresInSec } = await signSession(jwt.sign as unknown as SignFn, auth);
-      set.headers["set-cookie"] = sessionCookieHeader(token, expiresInSec);
-      return { ok: true, expiresInSec };
+      const signed = await signSession(jwt.sign as unknown as SignFn, auth, sessionAuthTime);
+      if (!signed) {
+        return sessionEnded(set);
+      }
+      set.headers["set-cookie"] = sessionCookieHeader(signed.token, signed.expiresInSec);
+      return { ok: true, expiresInSec: signed.expiresInSec };
     })
     .post("/auth/logout", async ({ auth, set }) => {
       if (auth) {
@@ -131,15 +161,20 @@ export const registerAuthRoutes = (app: AppBase): AppBase =>
         await revokeUserSessions(auth.sub);
       }
       set.headers["set-cookie"] = clearSessionCookieHeader();
+      set.headers["clear-site-data"] = '"cookies", "storage", "cache"';
       return { ok: true };
     })
-    .get("/me", ({ auth, sessionExp, set }) => {
+    .get("/me", ({ auth, sessionExp, sessionAuthTime, set }) => {
       if (!auth) {
         set.status = 401;
         return unauthorized;
       }
+      // Legacy tokens without authTime cannot be refreshed, so their hard end is their own exp.
+      const maxExpiresSec =
+        sessionAuthTime !== null ? sessionHardExpirySec(sessionAuthTime, config.sessionMaxAgeSec) : sessionExp;
       return {
         ...auth,
-        sessionExpiresAt: sessionExp ? new Date(sessionExp * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") : null,
+        sessionExpiresAt: sessionExp ? epochSecToIso(sessionExp) : null,
+        sessionMaxExpiresAt: maxExpiresSec ? epochSecToIso(maxExpiresSec) : null,
       };
     }) as unknown as AppBase;

@@ -8,6 +8,16 @@ import { X } from "lucide-react";
 import type { ReactNode } from "react";
 import { cn } from "./cn";
 
+const isInsideOpenPopover = (target: EventTarget | null): boolean => {
+  const popover = target instanceof Element ? target.closest("[popover]") : null;
+  if (!popover) return false;
+  try {
+    return popover.matches(":popover-open");
+  } catch {
+    return false;
+  }
+};
+
 export function Sheet({
   open,
   onOpenChange,
@@ -29,6 +39,11 @@ export function Sheet({
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-surface/80 backdrop-blur-sm" />
         <Dialog.Content
+          onEscapeKeyDown={(event) => {
+            // Radix listens on the document in the capture phase, so Escape inside an open popover
+            // (such as the date picker) would close the whole sheet. Let the popover close alone.
+            if (isInsideOpenPopover(event.target)) event.preventDefault();
+          }}
           className={cn(
             "fixed inset-y-0 right-0 z-50 flex w-full max-w-xl flex-col border-l border-border bg-surface shadow-2xl",
             "focus:outline-none",

@@ -9,6 +9,10 @@ ContainerName=audit-fitsm-db
 Pod=audit-fitsm-pod.pod
 Image=docker.io/library/mariadb:12.3
 Label=io.audit-fitsm.project=audit-fitsm
+NoNewPrivileges=true
+# The MariaDB entrypoint chowns its datadir and drops to the mysql user; keep only what that needs.
+DropCapability=ALL
+AddCapability=CHOWN SETUID SETGID DAC_OVERRIDE FOWNER
 Environment=TZ=UTC
 Environment=MARIADB_AUTO_UPGRADE=1
 Environment=MARIADB_DATABASE=audit_fitsm

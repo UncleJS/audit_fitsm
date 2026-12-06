@@ -20,9 +20,12 @@ type TrendCard = {
 
 export default function TrendViewSection({
   trendSparkline,
+  trendSparklineLabel,
   trendLatest,
 }: {
   trendSparkline: string;
+  /** Text alternative read instead of the block characters. */
+  trendSparklineLabel: string;
   trendLatest: TrendCard[];
 }) {
   return (
@@ -36,9 +39,11 @@ export default function TrendViewSection({
           <CardContent className="space-y-4 p-5">
             <div className="flex items-center justify-between">
               <p className="text-sm font-medium text-fg-secondary">Capability sparkline</p>
-              <BarChart3 className="size-4 text-accent" />
+              <BarChart3 className="size-4 text-accent" aria-hidden="true" />
             </div>
-            <p className="font-mono text-4xl tracking-[0.3em] text-accent">{trendSparkline}</p>
+            <p role="img" aria-label={trendSparklineLabel} className="font-mono text-4xl tracking-[0.3em] text-accent">
+              {trendSparkline}
+            </p>
             <p className="text-sm text-muted">Latest 10 scored audits for the selected client.</p>
           </CardContent>
         </Card>

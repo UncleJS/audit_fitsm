@@ -9,7 +9,9 @@ export type MeResponse = {
   name: string;
   orgRoles: Record<string, string[]>;
   /** ISO-8601 UTC ("...Z") expiry of the current session cookie. */
-  sessionExpiresAt?: string;
+  sessionExpiresAt?: string | null;
+  /** ISO-8601 UTC hard end of the session: refreshing cannot extend it past this instant. */
+  sessionMaxExpiresAt?: string | null;
 };
 
 export const apiBaseUrl = (): string => {

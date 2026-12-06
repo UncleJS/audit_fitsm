@@ -17,7 +17,16 @@ export type SaveOptions = {
   keepalive?: boolean;
 };
 
-export type SaveOutcome = { ok: true; skipped?: boolean } | { ok: false; error: string };
+export type SaveOutcome =
+  | { ok: true; skipped?: boolean }
+  | {
+      ok: false;
+      error: string;
+      /** Network error, timeout or 5xx: worth retrying with backoff. */
+      transient?: boolean;
+      /** 409 with row conflicts: someone else changed rows this save tried to write. */
+      conflict?: boolean;
+    };
 
 export type SectionAdapter = {
   /** Latest normalized snapshot of the section's edits. */
@@ -34,6 +43,7 @@ export class AutosaveQueue<K extends string> {
   private readonly chains = new Map<K, Promise<unknown>>();
   private readonly inFlight = new Map<K, number>();
   private readonly generation = new Map<K, number>();
+  private readonly revisions = new Map<K, number>();
   private readonly listeners = new Set<() => void>();
 
   constructor(private readonly adapterFor: (section: K) => SectionAdapter | null) {}
@@ -49,10 +59,23 @@ export class AutosaveQueue<K extends string> {
     for (const listener of this.listeners) listener();
   }
 
+  private bump(section: K): void {
+    this.revisions.set(section, (this.revisions.get(section) ?? 0) + 1);
+  }
+
+  /**
+   * Changes only when this section's baseline is replaced or one of its saves finishes, so a
+   * per-section debounce can re-arm after its own save without being reset by other sections.
+   */
+  revision(section: K): number {
+    return this.revisions.get(section) ?? 0;
+  }
+
   /** Replaces the saved baseline (e.g. after loading server data). In-flight results for older baselines are ignored. */
   setBaseline(section: K, snapshot: string): void {
     this.saved.set(section, snapshot);
     this.generation.set(section, (this.generation.get(section) ?? 0) + 1);
+    this.bump(section);
     this.emit();
   }
 
@@ -119,6 +142,7 @@ export class AutosaveQueue<K extends string> {
       return { ok: false, error: error instanceof Error && error.message ? error.message : "Save failed." };
     } finally {
       this.inFlight.set(section, (this.inFlight.get(section) ?? 1) - 1);
+      this.bump(section);
       this.emit();
     }
   }

@@ -13,12 +13,20 @@ How Audit FitSM authenticates browsers, protects writes, authorizes org roles, l
   - [Request flow](#request-flow)
 - [CSRF protection](#csrf-protection)
 - [Authorization](#authorization)
+  - [Existence oracles](#existence-oracles)
 - [Rate limits](#rate-limits)
 - [Validation and errors](#validation-and-errors)
+  - [Request limits and strict input](#request-limits-and-strict-input)
+  - [Optimistic concurrency](#optimistic-concurrency)
+- [API security headers](#api-security-headers)
+- [Web Content-Security-Policy](#web-content-security-policy)
+- [Safe redirects](#safe-redirects)
 - [API docs access](#api-docs-access)
 - [Files and exports](#files-and-exports)
 - [Network exposure](#network-exposure)
+- [Container hardening](#container-hardening)
 - [Secrets](#secrets)
+- [Known trade-offs](#known-trade-offs)
 
 ## Sessions
 
@@ -40,7 +48,7 @@ Browser sessions are cookie-only. The cookie `audit_fitsm_session` carries a sig
 
 ### Logout
 
-`POST /auth/logout` clears the cookie and increments the user's `token_version`. That ends every session of that user everywhere (other tabs, other devices, copied cookies). The `/logout` page calls it before returning to `/login`.
+`POST /auth/logout` clears the cookie and increments the user's `token_version`. That ends every session of that user everywhere (other tabs, other devices, copied cookies). It also sends `Clear-Site-Data: "cookies", "storage", "cache"`. The `/logout` page calls it before returning to `/login`.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -106,6 +114,39 @@ Request bodies are validated with zod. Invalid payloads return `400`, duplicate 
 
 [↑ Back to TOC](#table-of-contents)
 
+## API security headers
+
+`applySecurityHeaders` in `apps/api/src/app-base.ts` runs for every response: normal handlers, error responses and early returns (`OPTIONS`, `429`, `413`, `403`), which skip the normal after-handle hook and so get the headers up front. It sets:
+
+- `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, `X-Permitted-Cross-Domain-Policies: none`;
+- `Cross-Origin-Resource-Policy: same-origin` and `Cross-Origin-Opener-Policy: same-origin`;
+- `Cache-Control: no-store` on every path except `/health`, unless a handler already set its own value (exports set `no-store` explicitly);
+- `Clear-Site-Data: "cookies", "storage", "cache"` on `POST /auth/logout`.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Web Content-Security-Policy
+
+`apps/web/middleware.ts` sets a per-request CSP on page responses using `buildCsp` from `apps/web/app/lib/csp.ts`:
+
+- `script-src 'self' 'nonce-<random>' 'sha256-<theme script>' 'strict-dynamic'`: a fresh 16-byte nonce per request, passed to Next.js through the `x-nonce` request header. The inline theme script that applies the saved theme before first paint is allowed by its SHA-256 hash, computed from the same constant the layout renders.
+- `'unsafe-eval'` is added to `script-src` only when `NODE_ENV=development`, together with a `ws:`/`wss:` `connect-src` entry for hot reload.
+- `style-src 'self' 'unsafe-inline'` is a known trade-off: React and Radix set inline `style` attributes, and styles cannot run script.
+- `connect-src 'self'` plus the API origin: `NEXT_PUBLIC_API_URL` when set, otherwise the page's own hostname on port `1261`. The hostname must be a plain DNS name or IP literal, so request headers cannot inject CSP syntax.
+- `default-src 'self'`, `img-src 'self' data: blob:`, `font-src 'self' data:`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'`, `form-action 'self'`.
+
+Static assets and prefetch requests are skipped by the middleware matcher.
+[↑ Back to TOC](#table-of-contents)
+
+## Safe redirects
+
+The login page's `?next=` target goes through `safeNextPath` (`apps/web/app/lib/redirect.ts`). It accepts only a same-site path that starts with exactly one `/`, and otherwise falls back to `/`:
+
+- rejects protocol-relative (`//host`), backslash (`/\host`) and absolute URLs, and control characters;
+- rejects dot-segment tricks that collapse to `//host` after parsing (the normalized output is re-validated, and must be a fixed point);
+- rejects `/login` and `/logout` in any case, with trailing slashes or percent-encoding, to avoid loops and accidental sign-outs.
+[↑ Back to TOC](#table-of-contents)
+
 ## API docs access
 
 `/docs` and `/openapi.json` are public only when `NODE_ENV` is `development` or `test`. Otherwise (including the local Quadlet runtime, which does not set `NODE_ENV`) they need a valid session: sign in through the web UI at `http://127.0.0.1:1260` first.
@@ -116,12 +157,19 @@ Request bodies are validated with zod. Invalid payloads return `400`, duplicate 
 
 PDF downloads resolve `file_path` under `EXPORTS_DIR` and reject `..`. CSV cells that look like spreadsheet formulas are prefixed with a quote.
 
+PDF generation is rate limited per user: `PDF_EXPORT_LIMIT` exports (default `5`) per `PDF_EXPORT_WINDOW_SEC` (default `300`), then `429` with `retry-after`. After each export only the newest `PDF_EXPORT_KEEP` PDFs per audit (default `10`, minimum `1`) are kept; older rows are archived and their files deleted.
+
 [↑ Back to TOC](#table-of-contents)
 
 ## Network exposure
 
 Only the web (`127.0.0.1:1260`) and API (`127.0.0.1:1261`) ports are published, on loopback. phpMyAdmin (`127.0.0.1:1263`) is published only when installed with `scripts/install.sh --with-phpmyadmin`, and has no stored credentials. MariaDB is never published; containers in the pod reach it on `127.0.0.1:3306`.
 
+[↑ Back to TOC](#table-of-contents)
+
+## Container hardening
+
+Both the dev (`quadlet/audit-fitsm-dev.container`) and DB (`quadlet/audit-fitsm-db.container`) units set `NoNewPrivileges=true` and `DropCapability=ALL`. The MariaDB unit adds back only `CHOWN SETUID SETGID DAC_OVERRIDE FOWNER`, which its entrypoint needs to chown the data directory and drop to the `mysql` user. The app runs as a non-root user inside rootless Podman.
 [↑ Back to TOC](#table-of-contents)
 
 ## Secrets
@@ -135,6 +183,15 @@ Only the web (`127.0.0.1:1260`) and API (`127.0.0.1:1261`) ports are published, 
 | `audit-fitsm-jwt-secret` | `JWT_SECRET` (dev) |
 
 The API refuses to start without `JWT_SECRET` and `DB_PASSWORD`, and rejects the old placeholder values. CI (`scripts/ci-strict.sh`) creates its own random `audit-fitsm-ci-*` secrets per run. `scripts/check-secrets.sh` fails the build on committed keys or hard-coded secret values. `.env.example` documents the variables only and holds no secrets.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Known trade-offs
+
+- The per-email login lockout can be used to lock out a known user: an attacker who knows an email can exhaust its failed-attempt bucket (`LOGIN_RATE_LIMIT_MAX` per email and IP, `LOGIN_RATE_LIMIT_EMAIL_GLOBAL_MAX` across IPs) and block sign-in until the window ends. The limits trade this against brute-force protection.
+- Rate-limit buckets are held in memory: they reset on restart and are not shared across API instances.
+- Behind a reverse proxy, set `NEXT_PUBLIC_API_URL`. Otherwise the CSP `connect-src` is derived from the `Host` header (and `x-forwarded-proto`), which may not match the public API origin.
+- `style-src` allows `'unsafe-inline'` (see [Web Content-Security-Policy](#web-content-security-policy)).
 
 [↑ Back to TOC](#table-of-contents)
 

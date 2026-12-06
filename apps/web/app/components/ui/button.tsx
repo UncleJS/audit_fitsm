@@ -39,6 +39,8 @@ export function Button({ className, variant = "primary", size = "md", active, ch
         active && "border-primary bg-primary/20 text-accent",
         className,
       )}
+      // Toggle buttons (those given `active`) expose their state to assistive tech.
+      aria-pressed={active === undefined ? undefined : active}
       {...props}
     >
       {children}

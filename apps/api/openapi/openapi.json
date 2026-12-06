@@ -64,6 +64,82 @@
             "minimum": 1
           }
         }
+      },
+      "InvalidReferences": {
+        "type": "object",
+        "required": ["error", "unknown"],
+        "properties": {
+          "error": {
+            "type": "string",
+            "enum": ["Invalid request payload"]
+          },
+          "unknown": {
+            "type": "object",
+            "description": "Unknown values per kind; only non-empty lists are present",
+            "properties": {
+              "requirementCodes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "scoreLabels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "fieldKeys": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "processCodes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "scopeCodes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "type": "object",
+        "required": ["error", "conflicts"],
+        "properties": {
+          "error": {
+            "type": "string",
+            "enum": ["Conflict"]
+          },
+          "conflicts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "requirementCode": {
+                  "type": "string"
+                },
+                "fieldKey": {
+                  "type": "string"
+                },
+                "currentUpdatedUTC": {
+                  "type": ["string", "null"],
+                  "format": "date-time",
+                  "description": "ISO 8601 UTC with milliseconds and Z (e.g. 2026-11-08T14:05:09.123Z)"
+                }
+              }
+            }
+          }
+        },
+        "description": "Nothing was written; reload and retry with the current updatedAt."
       }
     },
     "parameters": {
@@ -75,6 +151,48 @@
         "schema": {
           "type": "string",
           "enum": ["1"]
+        }
+      }
+    },
+    "responses": {
+      "InvalidId": {
+        "description": "Invalid path ID, or invalid payload",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Not found, or the caller has no role in the owning org",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "Request body larger than MAX_REQUEST_BODY_BYTES",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "Optimistic concurrency conflict",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Conflict"
+            }
+          }
         }
       }
     }
@@ -194,6 +312,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           }
         },
         "security": [],
@@ -244,6 +365,11 @@
                       "type": ["string", "null"],
                       "format": "date-time",
                       "description": "Session expiry in UTC, ISO 8601 with Z (e.g. 2026-11-08T14:05:09Z)"
+                    },
+                    "sessionMaxExpiresAt": {
+                      "type": ["string", "null"],
+                      "format": "date-time",
+                      "description": "Absolute session end (login + SESSION_MAX_AGE_SEC) in UTC, ISO 8601 with Z; refresh cannot extend past it"
                     }
                   }
                 }
@@ -292,6 +418,9 @@
           },
           "400": {
             "description": "Invalid or malformed payload"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           }
         },
         "parameters": [
@@ -320,13 +449,18 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           }
         ],
         "responses": {
           "200": {
             "description": "Organization user list"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
           }
         }
       },
@@ -338,8 +472,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "$ref": "#/components/parameters/CsrfHeader"
@@ -356,7 +492,7 @@
             "description": "Invalid or malformed payload"
           },
           "409": {
-            "description": "Email belongs to a system administrator or a user of another client",
+            "description": "The email belongs to an account that cannot be added to this client (one generic message for every reason)",
             "content": {
               "application/json": {
                 "schema": {
@@ -364,8 +500,12 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           }
-        }
+        },
+        "description": "Creates a user, or grants roles to an existing account that already has a membership in this org (system admins: any non-system-admin account). Never changes an existing password or name. roles: at most 20 codes of up to 64 characters; email up to 191 characters."
       }
     },
     "/orgs/{orgId}/users/{userId}/roles": {
@@ -377,16 +517,20 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "name": "userId",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "$ref": "#/components/parameters/CsrfHeader"
@@ -408,6 +552,29 @@
           },
           "400": {
             "description": "Invalid or malformed payload"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "404": {
+            "description": "User does not exist or has no membership (active or archived) in this org (system admins may manage any user)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "User already belongs to another client",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -421,8 +588,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           }
         ],
         "responses": {
@@ -438,6 +607,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
           }
         }
       },
@@ -449,8 +621,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "$ref": "#/components/parameters/CsrfHeader"
@@ -487,7 +661,20 @@
             "description": "Invalid or malformed payload"
           },
           "409": {
-            "description": "An audit with this name already exists for this client",
+            "description": "Duplicate audit name, or the org is archived (system admins: {error: 'Organisation is archived'})",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "404": {
+            "description": "Org not found, or archived (non-system-admins)",
             "content": {
               "application/json": {
                 "schema": {
@@ -496,7 +683,8 @@
               }
             }
           }
-        }
+        },
+        "description": "auditDate must be a real yyyy-MM-dd date with a year from 1900 to 2999."
       }
     },
     "/audits/{auditId}/status": {
@@ -508,8 +696,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "$ref": "#/components/parameters/CsrfHeader"
@@ -551,6 +741,12 @@
           },
           "400": {
             "description": "Invalid or malformed payload"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           }
         }
       }
@@ -564,13 +760,21 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           }
         ],
         "responses": {
           "200": {
             "description": "Rows from v_all_results"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -584,8 +788,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "$ref": "#/components/parameters/CsrfHeader"
@@ -599,9 +805,30 @@
             "description": "Forbidden, or missing CSRF header"
           },
           "400": {
-            "description": "Invalid or malformed payload"
+            "description": "Invalid payload, or unknown processCodes / scopeCodes (nothing written)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidReferences"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           }
-        }
+        },
+        "description": "An omitted customGoalLevel keeps the stored value; null clears it. Returns { updated } with the number of rows written."
       }
     },
     "/audits/{auditId}/assessments": {
@@ -613,8 +840,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "$ref": "#/components/parameters/CsrfHeader"
@@ -622,13 +851,108 @@
         ],
         "responses": {
           "200": {
-            "description": "Update summary"
+            "description": "Rows actually changed and the new updatedAt per item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "updated": {
+                      "type": "integer"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "requirementCode": {
+                            "type": "string"
+                          },
+                          "updatedAt": {
+                            "type": ["string", "null"],
+                            "format": "date-time",
+                            "description": "ISO 8601 UTC with milliseconds and Z (e.g. 2026-11-08T14:05:09.123Z)"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
           },
           "403": {
             "description": "Forbidden, or missing CSRF header"
           },
           "400": {
-            "description": "Invalid or malformed payload"
+            "description": "Invalid payload, or unknown requirementCodes / scoreLabels (nothing written)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidReferences"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["items"],
+                "properties": {
+                  "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 1000,
+                    "items": {
+                      "type": "object",
+                      "required": ["requirementCode"],
+                      "properties": {
+                        "requirementCode": {
+                          "type": "string"
+                        },
+                        "scoreLabel": {
+                          "type": "string",
+                          "description": "Omit to keep the stored score (new rows start at 'Select …'); unknown labels return 400"
+                        },
+                        "commentText": {
+                          "type": ["string", "null"],
+                          "description": "Omit to keep, null to clear"
+                        },
+                        "evidenceText": {
+                          "type": ["string", "null"],
+                          "description": "Omit to keep, null to clear"
+                        },
+                        "baseUpdatedUTC": {
+                          "type": ["string", "null"],
+                          "format": "date-time",
+                          "description": "Optimistic concurrency: the updatedAt the client last saw (null = no row yet). Omit for last-write-wins."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -642,8 +966,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "$ref": "#/components/parameters/CsrfHeader"
@@ -658,6 +984,12 @@
           },
           "400": {
             "description": "Invalid or malformed payload"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           }
         }
       }
@@ -671,13 +1003,21 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           }
         ],
         "responses": {
           "200": {
             "description": "History payload"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -691,8 +1031,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "$ref": "#/components/parameters/CsrfHeader"
@@ -707,6 +1049,12 @@
           },
           "400": {
             "description": "Invalid or malformed payload"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           }
         }
       }
@@ -720,8 +1068,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "$ref": "#/components/parameters/CsrfHeader"
@@ -746,6 +1096,12 @@
                 }
               }
             }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           }
         }
       }
@@ -759,13 +1115,21 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           }
         ],
         "responses": {
           "200": {
-            "description": "Audit details"
+            "description": "Detail fields with responses; each row includes updatedAt (ISO 8601 UTC, ms) for baseUpdatedUTC"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       },
@@ -777,8 +1141,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "$ref": "#/components/parameters/CsrfHeader"
@@ -786,13 +1152,104 @@
         ],
         "responses": {
           "200": {
-            "description": "Update summary"
+            "description": "Rows actually changed and the new updatedAt per item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "updated": {
+                      "type": "integer"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "fieldKey": {
+                            "type": "string"
+                          },
+                          "updatedAt": {
+                            "type": ["string", "null"],
+                            "format": "date-time",
+                            "description": "ISO 8601 UTC with milliseconds and Z (e.g. 2026-11-08T14:05:09.123Z)"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
           },
           "403": {
             "description": "Forbidden, or missing CSRF header"
           },
           "400": {
-            "description": "Invalid or malformed payload"
+            "description": "Invalid payload, or unknown fieldKeys (nothing written)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidReferences"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["items"],
+                "properties": {
+                  "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 1000,
+                    "items": {
+                      "type": "object",
+                      "required": ["fieldKey"],
+                      "properties": {
+                        "fieldKey": {
+                          "type": "string"
+                        },
+                        "responseText": {
+                          "type": ["string", "null"],
+                          "description": "Omit to keep, null to clear"
+                        },
+                        "noteText": {
+                          "type": ["string", "null"],
+                          "description": "Omit to keep, null to clear"
+                        },
+                        "baseUpdatedUTC": {
+                          "type": ["string", "null"],
+                          "format": "date-time",
+                          "description": "Optimistic concurrency: the updatedAt the client last saw (null = no row yet). Omit for last-write-wins."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -806,13 +1263,21 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           }
         ],
         "responses": {
           "200": {
-            "description": "Conclusion payload"
+            "description": "Conclusion payload, including updatedAt (ISO 8601 UTC, ms)"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       },
@@ -824,8 +1289,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "$ref": "#/components/parameters/CsrfHeader"
@@ -833,13 +1300,60 @@
         ],
         "responses": {
           "200": {
-            "description": "Update summary"
+            "description": "updated is 0 when nothing changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "updated": {
+                      "type": "integer"
+                    },
+                    "updatedAt": {
+                      "type": ["string", "null"],
+                      "format": "date-time",
+                      "description": "ISO 8601 UTC with milliseconds and Z (e.g. 2026-11-08T14:05:09.123Z)"
+                    }
+                  }
+                }
+              }
+            }
           },
           "403": {
             "description": "Forbidden, or missing CSRF header"
           },
           "400": {
             "description": "Invalid or malformed payload"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "conclusionText": {
+                    "type": ["string", "null"],
+                    "description": "Omit to keep (no write), null to clear"
+                  },
+                  "baseUpdatedUTC": {
+                    "type": ["string", "null"],
+                    "format": "date-time",
+                    "description": "Optimistic concurrency: the updatedAt the client last saw (null = no row yet). Omit for last-write-wins."
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -853,13 +1367,21 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           }
         ],
         "responses": {
           "200": {
-            "description": "Grouped audit workspace payload"
+            "description": "Workspace payload. Requirements and detail rows carry updatedAt; conclusion.updatedAt and conclusionUpdatedAt carry the conclusion's. Send these back as baseUpdatedUTC."
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -873,13 +1395,21 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           }
         ],
         "responses": {
           "200": {
             "description": "Export list"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -893,8 +1423,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "name": "report",
@@ -909,6 +1441,12 @@
         "responses": {
           "200": {
             "description": "CSV binary"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -922,8 +1460,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "name": "report",
@@ -938,6 +1478,9 @@
         "responses": {
           "200": {
             "description": "CSV binary"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
           }
         }
       }
@@ -951,8 +1494,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "$ref": "#/components/parameters/CsrfHeader"
@@ -967,8 +1512,32 @@
           },
           "400": {
             "description": "Invalid or malformed payload"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "description": "Per-user PDF export limit (PDF_EXPORT_LIMIT per PDF_EXPORT_WINDOW_SEC) reached; see retry-after",
+            "headers": {
+              "retry-after": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
-        }
+        },
+        "description": "Only the newest PDF_EXPORT_KEEP exports per audit are kept; older files are deleted and their rows archived."
       }
     },
     "/audits/{auditId}/exports/{exportId}/download": {
@@ -980,21 +1549,31 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           },
           {
             "name": "exportId",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           }
         ],
         "responses": {
           "200": {
             "description": "PDF binary"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -1008,13 +1587,21 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           }
         ],
         "responses": {
           "200": {
             "description": "Rows from v_certification_results"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -1028,13 +1615,21 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           }
         ],
         "responses": {
           "200": {
             "description": "Rows from v_gap_analysis"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -1048,13 +1643,18 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Positive integer ID; anything else returns 400"
           }
         ],
         "responses": {
           "200": {
             "description": "Rows from v_trends"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
           }
         }
       }
@@ -1087,7 +1687,7 @@
             }
           },
           "401": {
-            "description": "No valid session (cookie cleared)",
+            "description": "No session, a legacy token without authTime, or the absolute session lifetime is reached; the cookie is cleared",
             "content": {
               "application/json": {
                 "schema": {
@@ -1105,6 +1705,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           }
         }
       }
@@ -1112,7 +1715,7 @@
     "/auth/logout": {
       "post": {
         "summary": "Log out and revoke every session of the user",
-        "description": "Bumps the user's token version, so all outstanding session cookies stop working, then clears the cookie. Succeeds without a session too.",
+        "description": "Clears the cookie, revokes all sessions and sends Clear-Site-Data: \"cookies\", \"storage\", \"cache\".",
         "security": [
           {},
           {
@@ -1149,6 +1752,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           }
         }
       }

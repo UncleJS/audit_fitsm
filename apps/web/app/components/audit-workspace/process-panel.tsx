@@ -4,6 +4,7 @@
 "use client";
 
 import { Fragment } from "react";
+import { scoredCountOf } from "../../lib/audit-snapshots";
 import { formatLocalTimestamp } from "../../lib/date-format";
 import { decodeHtmlEntities } from "../../lib/text-format";
 import { Badge } from "../ui/badge";
@@ -15,6 +16,7 @@ type Requirement = {
   requirementCode: string;
   requirementText: string;
   scoreLabel?: string;
+  scoreGuidance?: Record<string, string>;
 };
 
 type ProcessGroup = {
@@ -91,12 +93,10 @@ export default function ProcessPanel({
   const processCode = String(group.processCode);
   const isOpen = processUi.openProcessByCode[processCode] !== false;
   const density = processUi.panelDensityByProcess[processCode] ?? "comfortable";
+  const requirementsId = `process-requirements-${processCode.toLowerCase()}`;
   const isCompact = density === "compact";
   const reqTextareaRows = isCompact ? 3 : 4;
-  const scoredCount = (group.requirements ?? []).filter((req) => {
-    const label = String(assessmentState.edits[String(req.assessmentId)]?.scoreLabel ?? req.scoreLabel ?? "").trim();
-    return label && label !== "Select …";
-  }).length;
+  const { scored: scoredCount, total: requirementCount } = scoredCountOf(group.requirements, assessmentState.edits);
   const scopeEdit = scopeState.scopeEdits[processCode] ?? {
     processCode,
     certGoalLevel: group.certGoalLevel != null ? String(group.certGoalLevel) : "2",
@@ -110,7 +110,7 @@ export default function ProcessPanel({
       data-process-panel
       data-process-code={processCode}
       tabIndex={-1}
-      className="scroll-mt-24"
+      className="scroll-mt-[calc(var(--ws-sticky,6rem)+1rem)]"
     >
       <CardContent className="space-y-4 p-0">
         <div className="flex flex-col gap-4 border-b border-border/80 px-5 py-5 lg:flex-row lg:items-start lg:justify-between">
@@ -118,7 +118,7 @@ export default function ProcessPanel({
             <div className="flex flex-wrap items-center gap-2">
               <Badge>{processCode}</Badge>
               <Badge variant="info">
-                {scoredCount}/{(group.requirements ?? []).length} scored
+                {scoredCount}/{requirementCount} scored
               </Badge>
               <Badge variant="default">{decodeHtmlEntities(group.processAbbreviation)}</Badge>
             </div>
@@ -135,6 +135,7 @@ export default function ProcessPanel({
               size="sm"
               variant="secondary"
               active={density === "comfortable"}
+              aria-label={`Comfortable rows for ${processCode}`}
               onClick={() => actions.updatePanelDensity(processCode, "comfortable")}
             >
               Comfortable
@@ -143,6 +144,7 @@ export default function ProcessPanel({
               size="sm"
               variant="secondary"
               active={density === "compact"}
+              aria-label={`Compact rows for ${processCode}`}
               onClick={() => actions.updatePanelDensity(processCode, "compact")}
             >
               Compact
@@ -150,6 +152,9 @@ export default function ProcessPanel({
             <Button
               size="sm"
               variant="ghost"
+              aria-expanded={isOpen}
+              aria-controls={isOpen ? requirementsId : undefined}
+              aria-label={`${isOpen ? "Collapse" : "Expand"} requirements for ${processCode}`}
               onClick={() => processUi.setOpenProcessByCode((prev) => ({ ...prev, [processCode]: !isOpen }))}
             >
               {isOpen ? "Collapse" : "Expand"}
@@ -162,6 +167,7 @@ export default function ProcessPanel({
             <label className="grid gap-2 text-sm font-medium text-fg-secondary">
               <span>Scope</span>
               <select
+                aria-label={`Scope for ${processCode}`}
                 value={scopeEdit.scopeCode}
                 disabled={!permissions.canManageScopeTargets}
                 onChange={(event) =>
@@ -182,6 +188,7 @@ export default function ProcessPanel({
             <label className="grid gap-2 text-sm font-medium text-fg-secondary">
               <span>Cert goal</span>
               <select
+                aria-label={`Cert goal for ${processCode}`}
                 value={scopeEdit.certGoalLevel}
                 disabled={!permissions.canManageScopeTargets}
                 onChange={(event) =>
@@ -202,6 +209,7 @@ export default function ProcessPanel({
             <label className="grid gap-2 text-sm font-medium text-fg-secondary">
               <span>Custom goal</span>
               <select
+                aria-label={`Custom goal for ${processCode}`}
                 value={scopeEdit.customGoalLevel}
                 disabled={!permissions.canManageScopeTargets}
                 onChange={(event) =>
@@ -224,7 +232,7 @@ export default function ProcessPanel({
         </div>
 
         {isOpen ? (
-          <div className="space-y-2 px-5 pb-5">
+          <div id={requirementsId} className="space-y-2 px-5 pb-5">
             <p className="text-xs uppercase tracking-[0.16em] text-muted lg:hidden">
               Swipe horizontally for full requirement columns
             </p>
@@ -264,6 +272,7 @@ export default function ProcessPanel({
                           </td>
                           <td className={isCompact ? "px-3 py-2" : undefined}>
                             <select
+                              className="score-select"
                               aria-label={`Score for ${req.requirementCode}`}
                               value={edit.scoreLabel}
                               disabled={!permissions.canEdit}
@@ -275,11 +284,16 @@ export default function ProcessPanel({
                               }
                               onBlur={() => actions.requestAssessmentAutosave?.()}
                             >
-                              {(workspace.dropdowns?.scoreOptions ?? []).map((score) => (
-                                <option key={score.label} value={score.label}>
-                                  {decodeHtmlEntities(score.label)}
-                                </option>
-                              ))}
+                              {(workspace.dropdowns?.scoreOptions ?? []).map((score) => {
+                                const label = decodeHtmlEntities(score.label);
+                                const guidance = req.scoreGuidance?.[score.label];
+                                const text = guidance ? decodeHtmlEntities(guidance) : "";
+                                return (
+                                  <option key={score.label} value={score.label} title={text || undefined}>
+                                    {text ? `${label} – ${text}` : label}
+                                  </option>
+                                );
+                              })}
                             </select>
                           </td>
                           <td className={isCompact ? "px-3 py-2" : undefined}>
@@ -317,6 +331,9 @@ export default function ProcessPanel({
                               size="sm"
                               variant="secondary"
                               className="w-full"
+                              aria-expanded={isHistoryOpen}
+                              aria-controls={isHistoryOpen ? `history-${assessmentKey}` : undefined}
+                              aria-label={`${isHistoryOpen ? "Hide" : "Open"} notes and history for ${req.requirementCode}`}
                               onClick={() => actions.toggleAssessmentHistory(req.assessmentId)}
                             >
                               {isHistoryOpen ? "Hide" : "Open"}
@@ -324,7 +341,7 @@ export default function ProcessPanel({
                           </td>
                         </tr>
                         {isHistoryOpen ? (
-                          <tr>
+                          <tr id={`history-${assessmentKey}`}>
                             <td colSpan={5} className="bg-surface/85 px-4 py-4">
                               <div className="grid gap-4 lg:grid-cols-2">
                                 <div className="rounded-2xl border border-border bg-surface/55 p-4">
@@ -346,6 +363,7 @@ export default function ProcessPanel({
                                   <div className="mt-3">
                                     <Button
                                       size="sm"
+                                      aria-label={`Add note for ${req.requirementCode}`}
                                       onClick={() => actions.addAssessmentNote(req.assessmentId)}
                                       disabled={!permissions.canEdit}
                                     >

@@ -6,6 +6,7 @@
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { WORKSPACE_SECTIONS, type WorkspaceSection } from "../../../lib/audit-snapshots";
+import { AUTOSAVE_MAX_WAIT_MS, debounceDelayMs, retryDelayMs } from "../../../lib/autosave-conflicts";
 import { AutosaveQueue, type SaveOptions, type SaveOutcome } from "../../../lib/autosave-queue";
 import { registerFlusher, trackPendingSave } from "../../../lib/pending-saves";
 
@@ -43,7 +44,7 @@ export type SectionConfig = {
 };
 
 export type AutosaveStatus = {
-  status: "idle" | "saving" | "saved" | "error";
+  status: "idle" | "saving" | "saved" | "error" | "retrying";
   section: string;
   detail: string;
 };
@@ -55,6 +56,8 @@ type AutosaveOptions = {
   sections: Record<WorkspaceSection, SectionConfig>;
   send: (section: WorkspaceSection, snapshot: string, saved: string, options: SaveOptions) => Promise<SaveOutcome>;
   onSaved?: (section: WorkspaceSection) => void;
+  /** Unsaved work the queue cannot see (e.g. rows held back by a conflict); counts for the leave warning. */
+  hasHeldBackChanges?: boolean;
 };
 
 export const useUnsavedChangesWarning = (active: boolean): void => {
@@ -69,8 +72,14 @@ export const useUnsavedChangesWarning = (active: boolean): void => {
   }, [active]);
 };
 
-const withTimeout = <T>(work: Promise<T>, fallback: T, ms: number): Promise<T> =>
-  Promise.race([work, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]);
+/** Resolves with `fallback` after `ms` unless `work` settles first; the timer is always cleared. */
+const withTimeout = <T>(work: Promise<T>, fallback: T, ms: number): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms);
+  });
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+};
 
 function useDebouncedSectionSave(
   section: WorkspaceSection,
@@ -79,21 +88,35 @@ function useDebouncedSectionSave(
     queue: AutosaveQueue<WorkspaceSection>;
     ready: boolean;
     delayMs: number;
-    version: number;
     saveSection: (section: WorkspaceSection) => Promise<SaveOutcome>;
     lastFailed: Partial<Record<WorkspaceSection, string>>;
+    /** True while a backoff retry is scheduled; that retry sends the latest edits itself. */
+    retryScheduled: (section: WorkspaceSection) => boolean;
   },
 ): void {
   const { snapshot, enabled } = config;
-  const { queue, ready, delayMs, version, saveSection, lastFailed } = deps;
+  const { queue, ready, delayMs, saveSection, lastFailed, retryScheduled } = deps;
+  // Only this section's own revision re-arms the timer (after its save finishes or its baseline is
+  // replaced); saves of other sections no longer reset it.
+  const revision = queue.revision(section);
+  const firstDirtyAtRef = useRef<number | null>(null);
   useEffect(() => {
-    if (!ready || !enabled || !queue.hasBaseline(section)) return;
-    if (snapshot === queue.getSaved(section)) return;
+    if (!ready || !enabled || !queue.hasBaseline(section) || snapshot === queue.getSaved(section)) {
+      firstDirtyAtRef.current = null;
+      return;
+    }
     // Do not hammer the API with an unchanged payload that just failed; the next edit retries.
-    if (lastFailed[section] === snapshot) return;
-    const timeout = window.setTimeout(() => void saveSection(section), delayMs);
+    if (lastFailed[section] === snapshot || retryScheduled(section)) return;
+    const now = Date.now();
+    firstDirtyAtRef.current ??= now;
+    // Debounce, but save at least every AUTOSAVE_MAX_WAIT_MS while the user keeps typing.
+    const wait = debounceDelayMs(now, firstDirtyAtRef.current, delayMs, AUTOSAVE_MAX_WAIT_MS);
+    const timeout = window.setTimeout(() => {
+      firstDirtyAtRef.current = null;
+      void saveSection(section);
+    }, wait);
     return () => window.clearTimeout(timeout);
-  }, [ready, enabled, snapshot, delayMs, version]);
+  }, [ready, enabled, snapshot, delayMs, revision]);
 }
 
 /**
@@ -109,8 +132,17 @@ export function useAuditAutosave(options: AutosaveOptions) {
   optionsRef.current = options;
 
   const [status, setStatus] = useState<AutosaveStatus>({ status: "idle", section: "", detail: "" });
-  const [version, setVersion] = useState(0);
+  const [, setVersion] = useState(0);
   const lastFailedSnapshotRef = useRef<Partial<Record<WorkspaceSection, string>>>({});
+  const retryAttemptsRef = useRef<Partial<Record<WorkspaceSection, number>>>({});
+  const retryTimersRef = useRef<Partial<Record<WorkspaceSection, number>>>({});
+  const retryRef = useRef<(section: WorkspaceSection) => void>(() => undefined);
+
+  const clearRetry = (section: WorkspaceSection) => {
+    const timer = retryTimersRef.current[section];
+    if (timer !== undefined) window.clearTimeout(timer);
+    delete retryTimersRef.current[section];
+  };
 
   const queueRef = useRef<AutosaveQueue<WorkspaceSection> | null>(null);
   if (!queueRef.current) {
@@ -124,10 +156,34 @@ export function useAuditAutosave(options: AutosaveOptions) {
         const outcome = await optionsRef.current.send(section, snapshot, saved, sendOptions);
         if (outcome.ok) {
           delete lastFailedSnapshotRef.current[section];
-          setStatus({ status: "saved", section: label, detail: `${label} saved.` });
-          optionsRef.current.onSaved?.(section);
+          delete retryAttemptsRef.current[section];
+          clearRetry(section);
+          // A no-op (nothing to send) is not a save; do not claim one.
+          if (outcome.skipped) setStatus({ status: "idle", section: "", detail: "" });
+          else {
+            setStatus({ status: "saved", section: label, detail: `${label} saved.` });
+            optionsRef.current.onSaved?.(section);
+          }
+        } else if (outcome.transient && !sendOptions.keepalive) {
+          // Network error, timeout or 5xx: retry with exponential backoff and jitter (1s, 2s, 4s, … 30s).
+          const attempt = retryAttemptsRef.current[section] ?? 0;
+          retryAttemptsRef.current[section] = attempt + 1;
+          const delay = retryDelayMs(attempt);
+          clearRetry(section);
+          retryTimersRef.current[section] = window.setTimeout(() => {
+            delete retryTimersRef.current[section];
+            retryRef.current(section);
+          }, delay);
+          setStatus({
+            status: "retrying",
+            section: label,
+            detail: `${outcome.error || `Autosave failed for ${label}.`} Retrying in ${Math.ceil(delay / 1000)}s.`,
+          });
         } else {
+          // Not retried automatically: the payload is rejected as is; the next edit tries again.
           lastFailedSnapshotRef.current[section] = snapshot;
+          delete retryAttemptsRef.current[section];
+          clearRetry(section);
           setStatus({ status: "error", section: label, detail: outcome.error || `Autosave failed for ${label}.` });
         }
         return outcome;
@@ -142,6 +198,16 @@ export function useAuditAutosave(options: AutosaveOptions) {
     (section: WorkspaceSection, saveOptions: SaveOptions = {}) => queue.save(section, saveOptions),
     [queue],
   );
+  retryRef.current = (section) => void saveSection(section);
+
+  // Pending retry timers die with the page.
+  useEffect(
+    () => () => {
+      for (const timer of Object.values(retryTimersRef.current)) window.clearTimeout(timer);
+      retryTimersRef.current = {};
+    },
+    [],
+  );
 
   const enabledSections = useCallback(
     () => WORKSPACE_SECTIONS.filter((section) => optionsRef.current.sections[section].enabled),
@@ -149,7 +215,9 @@ export function useAuditAutosave(options: AutosaveOptions) {
   );
 
   const hasPendingChanges = useCallback(
-    () => optionsRef.current.ready && enabledSections().some((section) => queue.isPending(section)),
+    () =>
+      optionsRef.current.ready &&
+      (enabledSections().some((section) => queue.isPending(section)) || !!optionsRef.current.hasHeldBackChanges),
     [queue, enabledSections],
   );
 
@@ -180,12 +248,25 @@ export function useAuditAutosave(options: AutosaveOptions) {
     [queue],
   );
 
+  /** Clears a failure the user dealt with (e.g. a resolved conflict) so the next save is not suppressed. */
+  const clearFailure = useCallback((section: WorkspaceSection) => {
+    delete lastFailedSnapshotRef.current[section];
+    setStatus((current) => (current.status === "error" ? { status: "idle", section: "", detail: "" } : current));
+  }, []);
+
   const isSectionPending = useCallback((section: WorkspaceSection) => queue.isPending(section), [queue]);
 
-  // Debounced autosave, one timer per section. `version` re-arms the timer after each save so
-  // edits typed while a request was in flight are saved too.
-  const { ready, delayMs, sections } = options;
-  const debounce = { queue, ready, delayMs, version, saveSection, lastFailed: lastFailedSnapshotRef.current };
+  // Debounced autosave, one timer per section. Each section's own revision re-arms its timer after
+  // its save, so edits typed while a request was in flight are saved too.
+  const { ready, delayMs, sections, hasHeldBackChanges } = options;
+  const debounce = {
+    queue,
+    ready,
+    delayMs,
+    saveSection,
+    lastFailed: lastFailedSnapshotRef.current,
+    retryScheduled: (section: WorkspaceSection) => retryTimersRef.current[section] !== undefined,
+  };
   useDebouncedSectionSave("scope", sections.scope, debounce);
   useDebouncedSectionSave("assessments", sections.assessments, debounce);
   useDebouncedSectionSave("details", sections.details, debounce);
@@ -245,12 +326,13 @@ export function useAuditAutosave(options: AutosaveOptions) {
 
   const hasUnsavedChanges =
     ready &&
-    WORKSPACE_SECTIONS.some(
-      (section) =>
-        sections[section].enabled &&
-        queue.hasBaseline(section) &&
-        (sections[section].snapshot !== queue.getSaved(section) || queue.isBusy(section)),
-    );
+    (!!hasHeldBackChanges ||
+      WORKSPACE_SECTIONS.some(
+        (section) =>
+          sections[section].enabled &&
+          queue.hasBaseline(section) &&
+          (sections[section].snapshot !== queue.getSaved(section) || queue.isBusy(section)),
+      ));
 
   useUnsavedChangesWarning(hasUnsavedChanges);
 
@@ -261,6 +343,7 @@ export function useAuditAutosave(options: AutosaveOptions) {
     requestSave,
     flushAll,
     setBaseline,
+    clearFailure,
     isSectionPending,
   };
 }

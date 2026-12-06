@@ -11,6 +11,8 @@ Run the API integration suite and readiness checks against the running container
 - [Run the suite](#run-the-suite)
 - [Run readiness modes](#run-readiness-modes)
 - [What is validated](#what-is-validated)
+- [Adversarial suite](#adversarial-suite)
+- [Property tests](#property-tests)
 
 ## Scope
 
@@ -93,6 +95,38 @@ Mode behavior:
 Output is JSON with `ok: true` on success and includes the generated IDs. On failure the script exits non-zero and prints the failing step, status code and a response body snippet.
 
 The suite covers the API endpoints used by autosave and the manual save controls. Browser timing and blur behavior stay a frontend concern, but the underlying save endpoints are covered end to end.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Adversarial suite
+
+`scripts/adversarial-test.sh` runs `apps/api/scripts/adversarial-suite.ts` (`bun run adversarial:test`) inside the dev container against the running API. Unlike the integration suite it never stops at the first failure: every case is recorded as PASS, FAIL or SKIP, a per-category summary is printed, and the exit code is non-zero if any case failed. It seeds its own clients and users with unique names, so it can be re-run.
+
+| Category | Covers |
+|----------|--------|
+| A | hostile values: path IDs, dates, lengths, encodings, body size, validation |
+| B | role x audit status x operation combinations, checked against the table derived from `rbac.ts` |
+| D | state abuse: partial updates, optimistic concurrency, races, logout, session lifetime |
+| E | authentication and authorization: tokens, CSRF, IDOR, takeover, enumeration, cache headers |
+| F | resource abuse: rate limits, preflight, export spam, floods (runs last) |
+
+Category C (property-based, scrambled inputs) is covered by the fast-check tests; see [Property tests](#property-tests).
+
+```bash
+TEST_ADMIN_PASSWORD='<bootstrap admin password>' scripts/adversarial-test.sh
+# skip the login flood:
+ADVERSARIAL_SKIP_LOGIN_FLOOD=1 TEST_ADMIN_PASSWORD='<password>' scripts/adversarial-test.sh
+```
+
+It reads `TEST_ADMIN_EMAIL`, `TEST_ADMIN_PASSWORD` and `API_BASE_URL` (`TEST_API_URL` is an alias); the script forwards them into the container.
+
+Caveat: category F trips the rate limiters on purpose. The login-flood test fills the per-IP login bucket (`LOGIN_RATE_LIMIT_IP_MAX`, 15-minute window), so logins from the same IP get `429` for up to 15 minutes afterwards, and the request-flood cases cause `429`s for a few minutes. Set `ADVERSARIAL_SKIP_LOGIN_FLOOD=1` to skip the login flood, and avoid running the suite right before other tests or in a shared environment.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Property tests
+
+Property-based tests use [fast-check](https://github.com/dubzzz/fast-check) and live in `*.property.test.ts` files, currently `apps/api/src/csv.property.test.ts`, `apps/api/src/paths.property.test.ts` and, in `apps/web/app/lib/`, `redirect`, `text-format`, `date-format` and `autosave-queue` `.property.test.ts`. They are category C (scrambled inputs) of the adversarial review, which is why the black-box suite has no C. They are part of `bun run test:unit` (`bun test apps/api/src apps/api/scripts apps/web/app/lib`), so they run in the unit-test step with no running stack. Run them inside a container, not on the host.
 
 [↑ Back to TOC](#table-of-contents)
 
