@@ -5,11 +5,13 @@
  * Pure helpers for autosave retries, debouncing and optimistic-concurrency conflicts.
  *
  * Concurrency contract with the API:
- * - GET /audits/:id/workspace gives each row its last-modified instant (`updatedAt` / `updated_UTC`).
- * - PUT items (and the conclusion body) may carry `baseUpdatedUTC`: the instant the client last saw.
+ * - GET /audits/:id/workspace gives each row its integer `version` (bumped on every write of the row).
+ * - PUT items (and the conclusion body) may carry `baseVersion`: the version the client last saw.
  *   `null` means "I saw no row"; omitting it means last write wins.
- * - Success may return `items: [{ <key>, updatedAt }]` (conclusion: `updatedAt`) for the new bases.
- * - A stale base yields 409 `{ error: "Conflict", conflicts: [{ <key>, currentUpdatedUTC }] }`.
+ * - Success may return `items: [{ <key>, version }]` (conclusion: `version`) for the new bases.
+ * - A stale base yields 409 `{ error: "Conflict", conflicts: [{ <key>, currentVersion }] }`.
+ * The API still accepts the older `baseUpdatedUTC` (a millisecond stamp) for one release; this client no longer
+ * sends it, because two commits in the same millisecond looked equal to it.
  */
 
 import { parseUtcTimestamp } from "./date-format";
@@ -45,11 +47,19 @@ export const toIsoInstant = (value: unknown): string | null => {
   return ms === null ? null : new Date(ms).toISOString();
 };
 
-export type RowKeyField = "requirementCode" | "fieldKey";
-/** A row's concurrency base: ISO instant, null ("no row seen"), or undefined (omit: last write wins). */
-export type RowBase = string | null | undefined;
+/** A server row version (a positive integer), or null when absent or invalid. */
+export const toRowVersion = (value: unknown): number | null => {
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  if (typeof value === "string" && !/^\d{1,10}$/.test(value.trim())) return null;
+  const version = Number(value);
+  return Number.isSafeInteger(version) && version > 0 ? version : null;
+};
 
-export type ConflictEntry = { key: string; currentUpdatedUTC: string | null };
+export type RowKeyField = "requirementCode" | "fieldKey";
+/** A row's concurrency base: row version, null ("no row seen"), or undefined (omit: last write wins). */
+export type RowBase = number | null | undefined;
+
+export type ConflictEntry = { key: string; currentVersion: number | null };
 
 /** Single-row sections (the conclusion) use this key. */
 export const SINGLE_ROW_KEY = "conclusion";
@@ -67,15 +77,15 @@ export const parseConflicts = (body: unknown, keyField: RowKeyField | null): Con
     const record = raw as Record<string, unknown>;
     const key = keyField ? record[keyField] : SINGLE_ROW_KEY;
     if (typeof key !== "string" || !key) continue;
-    entries.push({ key, currentUpdatedUTC: toIsoInstant(record.currentUpdatedUTC) });
+    entries.push({ key, currentVersion: toRowVersion(record.currentVersion) });
   }
   return entries;
 };
 
 /**
- * New bases after a successful save. Every sent key gets the returned `updatedAt`; a key the
+ * New bases after a successful save. Every sent key gets the returned `version`; a key the
  * response does not mention gets `undefined` (omit the base until the next reload) so an API
- * that returns no stamps never makes our own previous write look like a conflict.
+ * that returns no versions never makes our own previous write look like a conflict.
  */
 export const basesAfterSave = (
   body: unknown,
@@ -86,8 +96,8 @@ export const basesAfterSave = (
   for (const key of sentKeys) result.set(key, undefined);
   if (!body || typeof body !== "object") return result;
   if (keyField === null) {
-    const stamp = toIsoInstant((body as Record<string, unknown>).updatedAt);
-    if (stamp) result.set(SINGLE_ROW_KEY, stamp);
+    const version = toRowVersion((body as Record<string, unknown>).version);
+    if (version !== null) result.set(SINGLE_ROW_KEY, version);
     return result;
   }
   const items = (body as { items?: unknown }).items;
@@ -96,8 +106,8 @@ export const basesAfterSave = (
     if (!raw || typeof raw !== "object") continue;
     const record = raw as Record<string, unknown>;
     const key = record[keyField];
-    const stamp = toIsoInstant(record.updatedAt);
-    if (typeof key === "string" && result.has(key) && stamp) result.set(key, stamp);
+    const version = toRowVersion(record.version);
+    if (typeof key === "string" && result.has(key) && version !== null) result.set(key, version);
   }
   return result;
 };
@@ -153,7 +163,7 @@ export type WorkspaceBases = {
 
 /**
  * Concurrency bases from a GET /audits/:id/workspace response. Assessment rows always exist, so
- * a missing stamp means "unknown" (omit). A detail field or conclusion without a stored row gets
+ * a missing version means "unknown" (omit). A detail field or conclusion without a stored row gets
  * null ("I saw no row"), so a row created meanwhile by someone else is reported as a conflict.
  */
 export const basesFromWorkspace = (data: any): WorkspaceBases => {
@@ -161,24 +171,23 @@ export const basesFromWorkspace = (data: any): WorkspaceBases => {
   for (const group of data?.groupedProcesses ?? []) {
     for (const req of group?.requirements ?? []) {
       const key = String(req?.requirementCode ?? "");
-      if (key) assessments.set(key, toIsoInstant(req?.updatedAt ?? req?.updated_UTC) ?? undefined);
+      if (key) assessments.set(key, toRowVersion(req?.version) ?? undefined);
     }
   }
   const details = new Map<string, RowBase>();
   for (const detail of data?.details ?? []) {
     const key = String(detail?.field_key ?? "");
     if (!key) continue;
-    const raw = detail?.updatedAt ?? detail?.updated_UTC;
-    details.set(key, raw == null ? null : (toIsoInstant(raw) ?? undefined));
+    details.set(key, detail?.version == null ? null : (toRowVersion(detail.version) ?? undefined));
   }
   const conclusion = new Map<string, RowBase>();
   const row = data?.conclusion;
-  // The API always returns a conclusion object; `{ updatedAt: null }` means no row is stored yet.
-  const stamp = row ? (row.updatedAt ?? row.updated_UTC) : null;
-  conclusion.set(SINGLE_ROW_KEY, stamp == null ? null : (toIsoInstant(stamp) ?? undefined));
+  // The API always returns a conclusion object; `{ version: null }` means no row is stored yet.
+  const version = row ? row.version : null;
+  conclusion.set(SINGLE_ROW_KEY, version == null ? null : (toRowVersion(version) ?? undefined));
   return { assessments, details, conclusion };
 };
 
-/** Adds `baseUpdatedUTC` to a PUT item when a base is known; leaves it out (last write wins) otherwise. */
-export const withBase = <T extends object>(item: T, base: RowBase): T & { baseUpdatedUTC?: string | null } =>
-  base === undefined ? item : { ...item, baseUpdatedUTC: base };
+/** Adds `baseVersion` to a PUT item when a base is known; leaves it out (last write wins) otherwise. */
+export const withBase = <T extends object>(item: T, base: RowBase): T & { baseVersion?: number | null } =>
+  base === undefined ? item : { ...item, baseVersion: base };

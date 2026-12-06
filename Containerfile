@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 UncleJS
-FROM docker.io/oven/bun:1.2.22 AS bunbin
+FROM docker.io/oven/bun:1.2.22@sha256:66ba69deede44e3af5dc542def218fdb3bcad2205900ea761dc5623bf973d2df AS bunbin
 
-FROM registry.access.redhat.com/ubi10/ubi-minimal:10.3-1795196920
+FROM registry.access.redhat.com/ubi10/ubi-minimal:10.3-1795196920@sha256:d63890a635f8f19177bce1775f74f587a47f4456844f1392456c4e3673a48753
 
 LABEL io.audit-fitsm.project="audit-fitsm"
 

@@ -99,10 +99,10 @@ PMA_DROPIN_FILE="${POD_DROPIN_DIR}/phpmyadmin.conf"
 DEV_IMAGE="localhost/${PROJECT_PREFIX}-dev:latest"
 CI_IMAGE="localhost/${PROJECT_PREFIX}-dev:ci"
 BUILT_IMAGES=("${DEV_IMAGE}" "${CI_IMAGE}")
-MARIADB_IMAGE="docker.io/library/mariadb:12.3"
-PMA_IMAGE="docker.io/library/phpmyadmin:5.2.3"
-BUN_IMAGE="docker.io/oven/bun:1.2.22"
-UBI_IMAGE="registry.access.redhat.com/ubi10/ubi-minimal:10.3-1795196920"
+MARIADB_IMAGE="docker.io/library/mariadb:12.3@sha256:627879448e584e4483ca080e2278c504e222324a745185b4e313a4e9a5ae3bba"
+PMA_IMAGE="docker.io/library/phpmyadmin:5.2.3@sha256:fdc649bd0f1aeef696807e6fe26fb727ccb82aea8505cf2740719b0132ab4fcd"
+BUN_IMAGE="docker.io/oven/bun:1.2.22@sha256:66ba69deede44e3af5dc542def218fdb3bcad2205900ea761dc5623bf973d2df"
+UBI_IMAGE="registry.access.redhat.com/ubi10/ubi-minimal:10.3-1795196920@sha256:d63890a635f8f19177bce1775f74f587a47f4456844f1392456c4e3673a48753"
 BASE_IMAGES=("${MARIADB_IMAGE}" "${PMA_IMAGE}" "${BUN_IMAGE}" "${UBI_IMAGE}")
 
 # --- Podman secrets (random values, created by install.sh) ---

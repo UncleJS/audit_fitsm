@@ -180,6 +180,7 @@ type Requirement = {
   commentText: string | null;
   evidenceText: string | null;
   updatedAt: string | null;
+  version: number | null;
 };
 type Group = { processCode: string; certGoalLevel: number | null; requirements: Requirement[] };
 type Workspace = {
@@ -191,8 +192,14 @@ type Workspace = {
     note_text: string | null;
     updated_UTC: string | null;
     updatedAt?: string | null;
+    version?: number | null;
   }>;
-  conclusion: { conclusion_text: string | null; updated_UTC?: string | null; updatedAt?: string | null };
+  conclusion: {
+    conclusion_text: string | null;
+    updated_UTC?: string | null;
+    updatedAt?: string | null;
+    version?: number | null;
+  };
   auditEvents: Array<{ event_type: string; new_value_json: unknown }>;
 };
 
@@ -732,26 +739,29 @@ const main = async (): Promise<void> => {
     if (res.json?.conclusion_text !== "c1") fail(`conclusion became ${JSON.stringify(res.json?.conclusion_text)}`);
   });
 
-  await check("D", "assessment baseUpdatedUTC stale -> 409 with conflicts, nothing written", async () => {
+  await check("D", "assessment baseVersion stale -> 409 with conflicts, nothing written", async () => {
     const r = nextReq();
     const seed = await api("PUT", `/audits/${auditWork}/assessments`, {
       session: adminSession,
       body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "occ0" }] },
     });
     expectOk(seed, "seed");
-    const base = requirementOf(await getWorkspace(auditWork), r.requirementCode).updatedAt;
-    if (!base) fail("workspace has no updatedAt");
+    const base = requirementOf(await getWorkspace(auditWork), r.requirementCode).version;
+    if (!Number.isInteger(base)) fail(`workspace version is ${JSON.stringify(base)}`);
     const firstWrite = await api("PUT", `/audits/${auditWork}/assessments`, {
       session: adminSession,
       body: {
-        items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "occ1", baseUpdatedUTC: base }],
+        items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "occ1", baseVersion: base }],
       },
     });
     expectOk(firstWrite, "first write with fresh base");
+    const returned = firstWrite.json?.items?.[0]?.version;
+    if (returned !== Number(base) + 1) fail(`PUT returned version ${returned}, expected ${Number(base) + 1}`);
+    // Sent straight after the first write: a millisecond stamp could look unchanged here, the version cannot.
     const stale = await api("PUT", `/audits/${auditWork}/assessments`, {
       session: adminSession,
       body: {
-        items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "occ2", baseUpdatedUTC: base }],
+        items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "occ2", baseVersion: base }],
       },
     });
     const after = requirementOf(await getWorkspace(auditWork), r.requirementCode);
@@ -760,16 +770,55 @@ const main = async (): Promise<void> => {
     if (typeof stale.json?.error !== "string") fail("409 body has no error string");
     if (!Array.isArray(conflicts) || conflicts.length !== 1) fail(`conflicts: ${JSON.stringify(conflicts)}`);
     if (conflicts[0].requirementCode !== r.requirementCode) fail("conflict requirementCode mismatch");
+    if (conflicts[0].currentVersion !== after.version) {
+      fail(`currentVersion ${conflicts[0].currentVersion} != stored ${after.version}`);
+    }
     if (conflicts[0].currentUpdatedUTC !== after.updatedAt) {
       fail(`currentUpdatedUTC ${conflicts[0].currentUpdatedUTC} != stored ${after.updatedAt}`);
     }
     if (after.commentText !== "occ1") fail(`stored comment is ${after.commentText}`);
+    const latest = after.version;
+    const fresh = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: {
+        items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "occ3", baseVersion: latest }],
+      },
+    });
+    expectOk(fresh, "write with the returned version");
+  });
+  await check("D", "deprecated baseUpdatedUTC fallback still detects a stale base", async () => {
+    const r = nextReq();
+    const seed = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "fb0" }] },
+    });
+    expectOk(seed, "seed");
+    const base = requirementOf(await getWorkspace(auditWork), r.requirementCode).updatedAt;
+    if (!base) fail("workspace has no updatedAt");
+    // Keep the two writes in different milliseconds; the stamp check cannot tell same-millisecond writes apart.
+    await Bun.sleep(5);
+    const first = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: {
+        items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "fb1", baseUpdatedUTC: base }],
+      },
+    });
+    expectOk(first, "fresh stamp");
+    const stale = await api("PUT", `/audits/${auditWork}/assessments`, {
+      session: adminSession,
+      body: {
+        items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "fb2", baseUpdatedUTC: base }],
+      },
+    });
+    expectStatus(stale, 409, "stale stamp");
+    const stored = requirementOf(await getWorkspace(auditWork), r.requirementCode).commentText;
+    if (stored !== "fb1") fail(`stale write landed: ${stored}`);
   });
   await check("D", "assessment stale base in a multi-item PUT writes nothing", async () => {
     const r1 = nextReq();
     const r2 = nextReq();
     const ws = await getWorkspace(auditWork);
-    const base1 = requirementOf(ws, r1.requirementCode).updatedAt;
+    const base1 = requirementOf(ws, r1.requirementCode).version;
     const bump = await api("PUT", `/audits/${auditWork}/assessments`, {
       session: adminSession,
       body: { items: [{ requirementCode: r1.requirementCode, scoreLabel: "1", commentText: "bumped" }] },
@@ -780,7 +829,7 @@ const main = async (): Promise<void> => {
       body: {
         items: [
           { requirementCode: r2.requirementCode, scoreLabel: "4", commentText: "should-not-land" },
-          { requirementCode: r1.requirementCode, scoreLabel: "1", commentText: "stale", baseUpdatedUTC: base1 },
+          { requirementCode: r1.requirementCode, scoreLabel: "1", commentText: "stale", baseVersion: base1 },
         ],
       },
     });
@@ -788,56 +837,73 @@ const main = async (): Promise<void> => {
     expectStatus(res, 409, "mixed stale write");
     if (requirementOf(after, r2.requirementCode).commentText === "should-not-land") fail("other item was written");
   });
-  await check("D", "details baseUpdatedUTC stale -> 409 with conflicts echoing fieldKey", async () => {
+  await check("D", "details baseVersion stale -> 409 with conflicts echoing fieldKey", async () => {
     const seed = await api("PUT", `/audits/${auditWork}/details`, {
       session: adminSession,
       body: { items: [{ fieldKey: detailKey2, responseText: "d0" }] },
     });
     expectOk(seed, "seed details");
-    // The contract: send back the row's `updatedAt` (ISO 8601 Z), not the raw DB column.
-    const base = (await getWorkspace(auditWork)).details.find((d) => d.field_key === detailKey2)?.updatedAt;
-    if (!base) fail("details row has no updatedAt");
+    const base = (await getWorkspace(auditWork)).details.find((d) => d.field_key === detailKey2)?.version;
+    if (!Number.isInteger(base)) fail(`details row version is ${JSON.stringify(base)}`);
     const first = await api("PUT", `/audits/${auditWork}/details`, {
       session: adminSession,
-      body: { items: [{ fieldKey: detailKey2, responseText: "d1", baseUpdatedUTC: base }] },
+      body: { items: [{ fieldKey: detailKey2, responseText: "d1", baseVersion: base }] },
     });
     expectOk(first, "fresh base");
+    if (first.json?.items?.[0]?.version !== Number(base) + 1) fail(`PUT returned ${describe(first)}`);
     const stale = await api("PUT", `/audits/${auditWork}/details`, {
       session: adminSession,
-      body: { items: [{ fieldKey: detailKey2, responseText: "d2", baseUpdatedUTC: base }] },
+      body: { items: [{ fieldKey: detailKey2, responseText: "d2", baseVersion: base }] },
     });
     const row = (await getWorkspace(auditWork)).details.find((d) => d.field_key === detailKey2);
     expectStatus(stale, 409, "stale details");
     const conflicts = stale.json?.conflicts;
     if (!Array.isArray(conflicts) || conflicts[0]?.fieldKey !== detailKey2)
       fail(`conflicts: ${JSON.stringify(conflicts)}`);
-    if (!conflicts[0]?.currentUpdatedUTC) fail("conflict has no currentUpdatedUTC");
+    if (conflicts[0]?.currentVersion !== row?.version) fail(`conflict version: ${JSON.stringify(conflicts[0])}`);
     if (row?.response_text !== "d1") fail(`stored response is ${row?.response_text}`);
   });
-  await check("D", "conclusion baseUpdatedUTC stale -> 409 with conflicts", async () => {
+  await check("D", "details baseVersion null conflicts with a row created meanwhile", async () => {
+    const free = (await getWorkspace(auditWork)).details.find((d) => d.field_key !== detailKey && d.version == null);
+    if (!free) return fail("no detail field without a stored row");
+    const create = await api("PUT", `/audits/${auditWork}/details`, {
+      session: adminSession,
+      body: { items: [{ fieldKey: free.field_key, responseText: "n1", baseVersion: null }] },
+    });
+    expectOk(create, "create with null base");
+    const again = await api("PUT", `/audits/${auditWork}/details`, {
+      session: adminSession,
+      body: { items: [{ fieldKey: free.field_key, responseText: "n2", baseVersion: null }] },
+    });
+    expectStatus(again, 409, "null base on an existing row");
+  });
+  await check("D", "conclusion baseVersion stale -> 409 with conflicts", async () => {
     const seed = await api("PUT", `/audits/${auditWork}/conclusion`, {
       session: adminSession,
       body: { conclusionText: "k0" },
     });
     expectOk(seed, "seed");
-    const base = (await api("GET", `/audits/${auditWork}/conclusion`, { session: adminSession })).json?.updatedAt;
-    if (!base) fail("conclusion has no updatedAt");
+    const base = (await api("GET", `/audits/${auditWork}/conclusion`, { session: adminSession })).json?.version;
+    if (!Number.isInteger(base)) fail(`conclusion version is ${JSON.stringify(base)}`);
     const first = await api("PUT", `/audits/${auditWork}/conclusion`, {
       session: adminSession,
-      body: { conclusionText: "k1", baseUpdatedUTC: base },
+      body: { conclusionText: "k1", baseVersion: base },
     });
     expectOk(first, "fresh base");
+    if (first.json?.version !== base + 1) fail(`PUT returned ${describe(first)}`);
     const stale = await api("PUT", `/audits/${auditWork}/conclusion`, {
       session: adminSession,
-      body: { conclusionText: "k2", baseUpdatedUTC: base },
+      body: { conclusionText: "k2", baseVersion: base },
     });
     const now = await api("GET", `/audits/${auditWork}/conclusion`, { session: adminSession });
     expectStatus(stale, 409, "stale conclusion");
     const conflicts = stale.json?.conflicts;
-    if (!Array.isArray(conflicts) || !conflicts[0]?.currentUpdatedUTC) fail(`conflicts: ${JSON.stringify(conflicts)}`);
+    if (!Array.isArray(conflicts) || conflicts[0]?.currentVersion !== now.json?.version) {
+      fail(`conflicts: ${JSON.stringify(conflicts)}`);
+    }
     if (now.json?.conclusion_text !== "k1") fail(`stored conclusion is ${now.json?.conclusion_text}`);
   });
-  await check("D", "omitting baseUpdatedUTC keeps last-write-wins", async () => {
+  await check("D", "omitting baseVersion keeps last-write-wins", async () => {
     const r = nextReq();
     for (const text of ["lww1", "lww2"]) {
       const res = await api("PUT", `/audits/${auditWork}/assessments`, {
@@ -847,6 +913,60 @@ const main = async (): Promise<void> => {
       expectOk(res, `write ${text}`);
     }
     if (requirementOf(await getWorkspace(auditWork), r.requirementCode).commentText !== "lww2") fail("last write lost");
+  });
+  await check("D", "baseVersion outside 1..2^32-1 or not an integer -> 400", async () => {
+    const r = reqs[0];
+    for (const baseVersion of [0, -1, 1.5, "1", 4_294_967_296]) {
+      const res = await api("PUT", `/audits/${auditWork}/assessments`, {
+        session: adminSession,
+        body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "1", baseVersion }] },
+      });
+      expectStatus(res, 400, `baseVersion ${JSON.stringify(baseVersion)}`);
+    }
+  });
+  await check("D", "batched assessments PUT over every requirement: versions, history and conflicts", async () => {
+    const batchReqs = allRequirements(await getWorkspace(auditRace));
+    const first = await api("PUT", `/audits/${auditRace}/assessments`, {
+      session: adminSession,
+      body: {
+        items: batchReqs.map((r, i) => ({
+          requirementCode: r.requirementCode,
+          scoreLabel: String(i % 5),
+          commentText: `batch-${i}`,
+          baseVersion: r.version,
+        })),
+      },
+    });
+    expectOk(first, "batch write");
+    const items: Array<{ requirementCode: string; version: number }> = first.json?.items ?? [];
+    if (items.length !== batchReqs.length) fail(`items ${items.length} != ${batchReqs.length}`);
+    const ws = await getWorkspace(auditRace);
+    for (const [i, r] of batchReqs.entries()) {
+      const stored = requirementOf(ws, r.requirementCode);
+      if (stored.commentText !== `batch-${i}`) fail(`${r.requirementCode} comment is ${stored.commentText}`);
+      const item = items.find((it) => it.requirementCode === r.requirementCode);
+      if (item?.version !== stored.version) fail(`${r.requirementCode} returned ${item?.version} != ${stored.version}`);
+    }
+    // Two stale items among fresh ones: both reported, nothing written.
+    const staleCodes = new Set([batchReqs[0].requirementCode, batchReqs[batchReqs.length - 1].requirementCode]);
+    const second = await api("PUT", `/audits/${auditRace}/assessments`, {
+      session: adminSession,
+      body: {
+        items: batchReqs.map((r) => ({
+          requirementCode: r.requirementCode,
+          scoreLabel: "1",
+          commentText: "batch-second",
+          baseVersion: staleCodes.has(r.requirementCode) ? r.version : requirementOf(ws, r.requirementCode).version,
+        })),
+      },
+    });
+    expectStatus(second, 409, "batch with stale items");
+    const reported = new Set((second.json?.conflicts ?? []).map((c: { requirementCode: string }) => c.requirementCode));
+    if (reported.size !== staleCodes.size || ![...staleCodes].every((code) => reported.has(code))) {
+      fail(`conflicts: ${JSON.stringify(second.json?.conflicts)}`);
+    }
+    const unchanged = await getWorkspace(auditRace);
+    if (allRequirements(unchanged).some((r) => r.commentText === "batch-second")) fail("a batch item was written");
   });
 
   await check("D", "20 concurrent PUTs on one requirement: 2xx|409, one value wins, history consistent", async () => {

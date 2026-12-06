@@ -56,6 +56,7 @@ import {
   withBase,
   withServerValues,
 } from "../../../lib/autosave-conflicts";
+import { csvExportPath, readCsvBomPreference, saveCsvBomPreference } from "../../../lib/csv-download";
 import { formatDateOnly, formatLocalTimestamp } from "../../../lib/date-format";
 import { decodeHtmlEntities } from "../../../lib/text-format";
 import { reserveKeepaliveBudget, type SaveOutcome, useAuditAutosave } from "./use-audit-workspace";
@@ -143,6 +144,7 @@ export default function AuditWorkspacePage() {
   const [isSavingStatus, setIsSavingStatus] = useState(false);
   const [downloadingExportId, setDownloadingExportId] = useState<number | null>(null);
   const [downloadingCsvKind, setDownloadingCsvKind] = useState<string | null>(null);
+  const [csvExcelBom, setCsvExcelBom] = useState(false);
   const [openProcessByCode, setOpenProcessByCode] = useState<Record<string, boolean>>({});
   const [panelDensityByProcess, setPanelDensityByProcess] = useState<Record<string, "comfortable" | "compact">>({});
   const [activeProcessCode, setActiveProcessCode] = useState("");
@@ -203,7 +205,7 @@ export default function AuditWorkspacePage() {
   const reloadAfterConflict = async (
     section: ConflictSection,
     saved: string,
-    entries: { key: string; currentUpdatedUTC: string | null }[],
+    entries: { key: string; currentVersion: number | null }[],
   ): Promise<number | null> => {
     let data: any;
     try {
@@ -229,7 +231,7 @@ export default function AuditWorkspacePage() {
     };
     const realEntries = entries.filter((entry) => {
       if (!isOwnWrite(entry.key)) return true;
-      basesRef.current[section].set(entry.key, serverBases[section].get(entry.key) ?? entry.currentUpdatedUTC);
+      basesRef.current[section].set(entry.key, serverBases[section].get(entry.key) ?? entry.currentVersion);
       return false;
     });
     entries = realEntries;
@@ -239,7 +241,7 @@ export default function AuditWorkspacePage() {
       decodeHtmlEntities((data?.details ?? []).find((detail: any) => String(detail?.field_key) === key)?.label ?? key);
 
     for (const entry of entries) {
-      const serverUpdatedUTC = serverBases[section].get(entry.key) ?? entry.currentUpdatedUTC;
+      const serverVersion = serverBases[section].get(entry.key) ?? entry.currentVersion;
       if (section === "assessments") {
         const serverRow = Object.values(next.edits).find((row) => row.requirementCode === entry.key);
         if (!serverRow) continue;
@@ -247,7 +249,7 @@ export default function AuditWorkspacePage() {
           key: entry.key,
           label: `Requirement ${entry.key}`,
           serverValue: serverRow,
-          serverUpdatedUTC,
+          serverVersion,
         };
       } else if (section === "details") {
         const serverRow = next.detailEdits[entry.key];
@@ -256,10 +258,10 @@ export default function AuditWorkspacePage() {
           key: entry.key,
           label: `Audit detail "${labelOfDetail(entry.key)}"`,
           serverValue: serverRow,
-          serverUpdatedUTC,
+          serverVersion,
         };
       } else {
-        fresh[entry.key] = { key: entry.key, label: "Conclusion", serverValue: next.conclusionEdit, serverUpdatedUTC };
+        fresh[entry.key] = { key: entry.key, label: "Conclusion", serverValue: next.conclusionEdit, serverVersion };
       }
     }
 
@@ -315,7 +317,7 @@ export default function AuditWorkspacePage() {
     const row = conflictsRef.current[section][key];
     if (!row) return;
     // Either way the next save is based on the version the user was shown.
-    basesRef.current[section].set(key, row.serverUpdatedUTC);
+    basesRef.current[section].set(key, row.serverVersion);
     if (choice === "discard") {
       if (section === "assessments") {
         setEdits((prev) => {
@@ -737,12 +739,20 @@ export default function AuditWorkspacePage() {
     }
   };
 
+  // The Excel BOM option is read after mount so server and client render the same markup first.
+  useEffect(() => setCsvExcelBom(readCsvBomPreference()), []);
+
+  const changeCsvExcelBom = (value: boolean) => {
+    setCsvExcelBom(value);
+    saveCsvBomPreference(value);
+  };
+
   const downloadAuditCsv = async (report: "all" | "certification" | "gaps") => {
     setMessage("");
     setDownloadingCsvKind(report);
     try {
       await downloadFile(
-        `/audits/${auditId}/exports/csv?report=${report}`,
+        csvExportPath(`/audits/${auditId}/exports/csv?report=${report}`, csvExcelBom),
         `audit-${auditId}-${report}.csv`,
         "CSV download failed.",
       );
@@ -1166,6 +1176,15 @@ export default function AuditWorkspacePage() {
                     {downloadingCsvKind === "gaps" ? "Downloading…" : "CSV: gaps"}
                   </Button>
                 </div>
+                <label className="flex items-center gap-2 text-sm text-muted">
+                  <input
+                    type="checkbox"
+                    className="size-4 w-4 accent-primary"
+                    checked={csvExcelBom}
+                    onChange={(event) => changeCsvExcelBom(event.target.checked)}
+                  />
+                  <span>Excel-compatible CSV (UTF-8 BOM)</span>
+                </label>
                 {message ? (
                   <div className="rounded-2xl border border-primary/25 bg-primary/10 px-4 py-3 text-sm text-accent">
                     {message}

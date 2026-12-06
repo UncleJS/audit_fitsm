@@ -3,6 +3,7 @@
 
 import "./globals.css";
 import type { ReactNode } from "react";
+import CspNonce from "./components/layout/csp-nonce";
 import SiteFooter from "./components/layout/site-footer";
 import { THEME_INIT_SCRIPT } from "./lib/theme";
 
@@ -26,6 +27,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body suppressHydrationWarning className="flex min-h-screen flex-col">
+        <CspNonce />
         <a href="#main" className="skip-link">
           Skip to main content
         </a>

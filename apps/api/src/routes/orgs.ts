@@ -25,7 +25,7 @@ import {
 const userCreateConflict = { error: "A user with this email address cannot be added to this client" };
 
 // Raised inside a transaction to roll it back and answer with the given status and body.
-class OrgWriteRejected extends Error {
+export class OrgWriteRejected extends Error {
   constructor(
     readonly httpStatus: number,
     readonly body: { error: string },
@@ -52,6 +52,79 @@ const lockMemberships = async (conn: Queryable, userId: number) => {
       active: row.membership_archived_UTC === null && row.role_archived_UTC === null,
     })),
   );
+};
+
+export type OrgUserCreateInput = {
+  orgId: number;
+  email: string;
+  displayName: string;
+  passwordHash: string;
+  roleIds: number[];
+  createdBy: number;
+  callerIsSystemAdmin: boolean;
+};
+
+/**
+ * The transactional part of POST /orgs/:orgId/users; `conn` must be inside a transaction.
+ *
+ * The email is looked up with a plain (non-locking) read. A locking read of a missing email would take a gap lock,
+ * and two concurrent creates holding the same gap deadlock on their INSERTs (a 500 once the retries run out).
+ * Instead a new email is simply inserted: a concurrent create of the same email waits on the unique index and then
+ * fails with a duplicate-key error, which the route answers with the same generic 409 as every other conflict.
+ * An existing account is locked by primary key (a record lock, no gap) and re-checked before roles are granted.
+ */
+export const createOrAttachOrgUser = async (
+  conn: Queryable,
+  input: OrgUserCreateInput,
+  revokeSessions: (userId: number, executor: Queryable) => Promise<void> = revokeUserSessions,
+): Promise<{ userId: number; existingUser: boolean }> => {
+  const findSql = "SELECT id FROM users WHERE active_email = ? LIMIT 1";
+  const [existingUsers] = await conn.query<RowDataPacket[]>(findSql, [input.email]);
+  const existingUserId = existingUsers.length ? Number(existingUsers[0]?.id) : null;
+
+  if (existingUserId !== null) {
+    // Lock the account row and re-check, on the latest committed version, that it still holds this email.
+    const [lockedUsers] = await conn.query<RowDataPacket[]>(
+      "SELECT id, (active_email = ?) AS still_active FROM users WHERE id = ? FOR UPDATE",
+      [input.email, existingUserId],
+    );
+    if (Number(lockedUsers[0]?.still_active) !== 1) throw new OrgWriteRejected(409, userCreateConflict);
+
+    // Existing account: this endpoint only grants roles. It never touches the password or display name,
+    // otherwise an org_admin could take over any account (including a system_admin) by "re-creating" it.
+    const memberships = await lockMemberships(conn, existingUserId);
+    const conflict =
+      memberships.isSystemAdmin ||
+      memberships.activeOrgIds.some((id) => id !== input.orgId) ||
+      (!memberships.anyOrgIds.includes(input.orgId) && !input.callerIsSystemAdmin);
+    if (conflict) throw new OrgWriteRejected(409, userCreateConflict);
+  }
+
+  let targetUserId = existingUserId;
+  if (targetUserId === null) {
+    // A duplicate-key error here (a concurrent create of the same email won) propagates to the route.
+    const [insertUser] = await conn.execute(
+      `INSERT INTO users (email, password_hash, display_name, auth_provider)
+       VALUES (?, ?, ?, 'local')`,
+      [input.email, input.passwordHash, input.displayName],
+    );
+    targetUserId = insertIdOf(insertUser);
+  }
+
+  for (const roleId of input.roleIds) {
+    await conn.execute(
+      `INSERT INTO org_user_roles (org_id, user_id, role_id, created_by)
+       VALUES (?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE archived_UTC = NULL, created_UTC = org_user_roles.created_UTC`,
+      [input.orgId, targetUserId, roleId, input.createdBy],
+    );
+  }
+
+  if (existingUserId !== null) {
+    // Role set changed: existing sessions must pick up the new roles on their next login.
+    await revokeSessions(existingUserId, conn);
+  }
+  return { userId: targetUserId, existingUser: existingUserId !== null };
 };
 
 export const registerOrgRoutes = (app: AppBase): AppBase =>
@@ -252,53 +325,19 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
       const passwordHash = await Bun.password.hash(payload.password, { algorithm: "argon2id" });
       const callerIsSystemAdmin = isSystemAdmin(auth);
 
+      const input: OrgUserCreateInput = {
+        orgId,
+        email: payload.email,
+        displayName: payload.displayName,
+        passwordHash,
+        roleIds: roleRows.map((role) => Number(role.id)),
+        createdBy: auth.sub,
+        callerIsSystemAdmin,
+      };
+
       let outcome: { userId: number; existingUser: boolean };
       try {
-        outcome = await withTransaction(async (conn) => {
-          // The lookup goes through the unique active_email index, so FOR UPDATE locks the row (or the gap for a
-          // new email) and concurrent creates of the same address serialize instead of racing.
-          const [existingUsers] = await conn.query<RowDataPacket[]>(
-            "SELECT id FROM users WHERE active_email = ? LIMIT 1 FOR UPDATE",
-            [payload.email],
-          );
-          const existingUserId = existingUsers.length ? Number(existingUsers[0].id) : null;
-
-          if (existingUserId !== null) {
-            // Existing account: this endpoint only grants roles. It never touches the password or display name,
-            // otherwise an org_admin could take over any account (including a system_admin) by "re-creating" it.
-            const memberships = await lockMemberships(conn, existingUserId);
-            const conflict =
-              memberships.isSystemAdmin ||
-              memberships.activeOrgIds.some((id) => id !== orgId) ||
-              (!memberships.anyOrgIds.includes(orgId) && !callerIsSystemAdmin);
-            if (conflict) throw new OrgWriteRejected(409, userCreateConflict);
-          }
-
-          let targetUserId = existingUserId;
-          if (targetUserId === null) {
-            const [insertUser] = await conn.execute(
-              `INSERT INTO users (email, password_hash, display_name, auth_provider)
-             VALUES (?, ?, ?, 'local')`,
-              [payload.email, passwordHash, payload.displayName],
-            );
-            targetUserId = insertIdOf(insertUser);
-          }
-
-          for (const role of roleRows) {
-            await conn.execute(
-              `INSERT INTO org_user_roles (org_id, user_id, role_id, created_by)
-             VALUES (?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE archived_UTC = NULL, created_UTC = org_user_roles.created_UTC`,
-              [orgId, targetUserId, Number(role.id), auth.sub],
-            );
-          }
-
-          if (existingUserId !== null) {
-            // Role set changed: existing sessions must pick up the new roles on their next login.
-            await revokeUserSessions(existingUserId, conn);
-          }
-          return { userId: targetUserId, existingUser: existingUserId !== null };
-        });
+        outcome = await withTransaction((conn) => createOrAttachOrgUser(conn, input));
       } catch (error) {
         if (error instanceof OrgWriteRejected) {
           set.status = error.httpStatus;

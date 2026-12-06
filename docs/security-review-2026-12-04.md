@@ -25,7 +25,7 @@ This review covered the API (`apps/api`), the web UI (`apps/web`) and the contai
 - The review found about 40 issues and fixed every critical, high and medium one. Five were high: an open redirect, an org-admin account takeover, a stored page crash, partial updates wiping data, and unknown values silently reset.
 - The adversarial suite went from 261 / 96 / 2 to 357 / 0 / 2 (pass / fail / skip).
 - The property tests went from 12 pass / 15 fail to all passing.
-- The fixed issues are listed below, by severity. Some lower-severity risks are not fixed; they are ranked in [Remaining risks](#remaining-risks).
+- The fixed issues are listed below, by severity. The Low risks were fixed on 2026-12-06 except two: a failed PDF export still counts against the limit (deliberate) and list virtualization (accepted). See [Remaining risks](#remaining-risks).
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -142,20 +142,12 @@ Fixed:
 
 ## Remaining risks
 
-Ranked from most to least severe. None is critical or high. The three medium risks listed in the original review were fixed on 2026-12-06 (see [Resolved since the review](#resolved-since-the-review)).
+Ranked from most to least severe. None is critical or high. The three medium risks and all but one Low risk of the original review were fixed on 2026-12-06 (see [Resolved since the review](#resolved-since-the-review)). What is left is deliberate or accepted.
 
 | Severity | Risk | Recommendation |
 |----------|------|----------------|
-| Low | IPv6 clients can rotate through a /64 to get around the general per-IP request limit (login limits are keyed per /64 since 2026-12-06) | Key the general request limiter on the /64 prefix too |
-| Low | The session cookie has no `Secure` flag on the loopback runtime | Turn on `Secure` whenever it is served over HTTPS (behind TLS) |
-| Low | `style-src 'unsafe-inline'` | Move inline styles to classes or nonce them, then drop it |
-| Low | The concurrency check compares stamps at millisecond precision, so two commits in the same millisecond look equal | An integer `version` column per row |
-| Low | User create can deadlock on gap locks under concurrent creates, which gives a 500 after the retries | INSERT and map a duplicate-key error to the generic 409 |
-| Low | Junk path segments still create their own per-route rate-limit buckets (bounded by the per-IP limit and `maxBuckets`) | Key on Elysia's matched route template |
-| Low | A large assessments PUT holds the audit row lock for about 3 queries per item | Batch reads and writes |
 | Low | A failed PDF export still counts against the limit | Deliberate: a failing renderer should not be hammered |
-| Low | Images are pinned by tag, not by digest; `audit-fitsm-phpmyadmin.container` lacks `NoNewPrivileges`/`DropCapability` | Pin digests; harden the phpMyAdmin unit if the image allows |
-| Low | No CSV BOM (Excel may misread UTF-8); no list virtualization in the workspace; footer has no AGPL §13 source link | Add a BOM option, virtualize long lists, and link the source in the footer |
+| Low | No list virtualization in the workspace | Accepted 2026-12-06: the FitSM-6 catalog is fixed at 21 processes and 82 requirements per audit, panels collapse and activity is capped at 100 events. Virtualizing would break find-in-page, jump navigation and focus during autosave |
 | Info | `install.sh --start` does not run migrations, so `/ready` returns 503 until `migrate.sh` runs | Documented in the README |
 | Info | `force-dynamic` layout (needed for the CSP nonce) turns off static rendering | Acceptable for an authenticated app |
 
@@ -166,6 +158,14 @@ Ranked from most to least severe. None is critical or high. The three medium ris
 | Medium | The per-email login lockout could lock a known user out (lockout DoS) | Fixed 2026-12-06. After a successful login the source (IPv4 address or IPv6 /64) is HMAC-hashed and stored as trusted for that user for `LOGIN_TRUSTED_SOURCE_RETENTION_DAYS` (default `90`). Trusted sources skip the global per-email backstop but still face the per-IP and per-(email, IP) limits; untrusted sources stay blocked. |
 | Medium | Rate-limit and PDF buckets were in memory: they reset on restart and were not shared between instances | Fixed 2026-12-06. Login and per-user PDF export buckets now live in MariaDB (`rate_limit_buckets`, `login_trusted_sources`; keys stored only as HMAC-SHA256 hashes keyed with `JWT_SECRET`), survive API restarts, are shared between instances and fail closed on DB errors. The general per-request limiter stays in memory, per instance. |
 | Medium | Behind a reverse proxy, CSP `connect-src` came from the Host header | Fixed 2026-12-06. Without `NEXT_PUBLIC_API_URL`, the Host-derived API origin is used only for hosts in the new `WEB_ALLOWED_HOSTS` allowlist (default `127.0.0.1,localhost`); otherwise `connect-src` is `'self'` only. `NEXT_PUBLIC_API_URL` always wins, and a production server without it logs a one-time warning. |
+| Low | The general request limiter let IPv6 clients rotate through a /64, and junk path segments created their own per-route buckets | Fixed 2026-12-06. The general limiter counts IPv4 per address and IPv6 per /64, like the login limits. The per-route bucket is keyed on Elysia's matched route template, and all unmatched paths share one `<unmatched>` bucket per client source and method. The IP-wide limit runs in `onRequest` (before body, size and CSRF checks); the per-route limit runs after routing and before the session lookup. 404s and parse failures are counted, so a flood of unknown URLs can now get `429` instead of `404`. |
+| Low | The session cookie had no `Secure` flag on the loopback runtime | Fixed 2026-12-06. New `SESSION_COOKIE_SECURE=auto\|1\|0` (default `auto`): `Secure` on an HTTPS request, on `X-Forwarded-Proto=https` only with `TRUST_PROXY=1`, or always with `NODE_ENV` production or staging. It applies to setting and clearing the cookie, and an invalid value fails at boot. Behind a TLS-terminating proxy, set `TRUST_PROXY=1` or `SESSION_COOKIE_SECURE=1`. |
+| Low | `style-src 'unsafe-inline'` | Fixed 2026-12-06. Production uses `style-src 'self' 'nonce-…'`, `style-src-elem 'self' 'nonce-…'` and `style-src-attr 'unsafe-inline'`. Radix Dialog's injected `<style>` gets the nonce through `__webpack_nonce__` (`components/layout/csp-nonce.tsx`). Dev keeps `'unsafe-inline'` for `<style>` because hot reload and the dev overlay inject styles without a nonce. Older browsers without `-elem`/`-attr` fall back to `style-src` and block `style=""` attributes. |
+| Low | The concurrency check compared stamps at millisecond precision, so two commits in the same millisecond looked equal | Fixed 2026-12-06. An integer `row_version` (migration `0019`) on assessments, details and conclusion. Clients send `baseVersion` (`null` = no row yet, omitted = last write wins); responses carry `version`; `409` conflicts carry `currentVersion`. `baseUpdatedUTC` / `currentUpdatedUTC` are deprecated and kept for one release, used only when `baseVersion` is absent. |
+| Low | User create could deadlock on gap locks under concurrent creates, which gave a 500 after the retries | Fixed 2026-12-06. A new email is inserted directly and a duplicate key gets the same generic `409`; an existing account is locked by primary key. |
+| Low | A large assessments PUT held the audit row lock for about 3 queries per item | Fixed 2026-12-06. The PUT is batched: one locking read, then multi-row writes in chunks of 100. |
+| Low | Images were pinned by tag, not by digest; the phpMyAdmin unit lacked `NoNewPrivileges`/`DropCapability` | Fixed 2026-12-06. All third-party images are pinned by multi-arch index digest (`name:tag@sha256:…`) in the `Containerfile`, the Quadlet units and `scripts/common.sh`. To bump one: `skopeo inspect --raw docker://<image>:<tag> \| sha256sum`, check that the `mediaType` is an image index, then update all three places. The phpMyAdmin unit runs with `NoNewPrivileges=true` and `DropCapability=ALL`, adding back only `CHOWN`, `DAC_OVERRIDE`, `SETUID`, `SETGID` and `NET_BIND_SERVICE`. |
+| Low | No CSV BOM (Excel may misread UTF-8); footer had no AGPL §13 source link | Fixed 2026-12-06. CSV exports accept `bom=0\|1` (default `0`); `1` prepends a UTF-8 BOM, any other value returns `400`. The UI has an "Excel-compatible CSV (UTF-8 BOM)" checkbox, remembered in `localStorage`. The footer links "Source" to `NEXT_PUBLIC_SOURCE_URL` (default `https://github.com/UncleJS/audit_fitsm`, `http(s)` only). |
 
 [↑ Back to TOC](#table-of-contents)
 

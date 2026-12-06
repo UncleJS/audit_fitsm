@@ -84,18 +84,29 @@ done < <(podman images -a -q --filter "label=${PROJECT_LABEL}" 2>/dev/null | sor
 
 log "removing pulled base images not used by other containers"
 skipped_images=()
+# Try each pinned reference and its plain name:tag form, so an image an older install pulled by tag
+# (before the digest pins, possibly a different digest by now) is removed as well.
+base_candidates=()
 for image in "${BASE_IMAGES[@]}"; do
+  base_candidates+=("${image}")
+  [[ "${image}" == *@* ]] && base_candidates+=("${image%@*}")
+done
+for image in "${base_candidates[@]}"; do
   podman image exists "${image}" 2>/dev/null || continue
-  users="$(podman ps -a --filter "ancestor=${image}" --format '{{.Names}}' 2>/dev/null | paste -sd, - || true)"
+  # Images are pinned as name:tag@sha256:digest; other projects reference the plain name:tag,
+  # so match on the name without the digest suffix.
+  image_name="${image%@*}"
+  users="$({ podman ps -a --filter "ancestor=${image_name}" --format '{{.Names}}' 2>/dev/null || true
+    podman ps -a --filter "ancestor=${image}" --format '{{.Names}}' 2>/dev/null || true; } | sort -u | paste -sd, - || true)"
   if [[ -n "${users}" ]]; then
     skipped_images+=("${image} (used by: ${users})")
     continue
   fi
   # Quadlet services run with --rm, so a stopped service of another project has no container; check
   # the other projects' unit files for the image (with or without the registry prefix) as well.
-  short_image="${image#*/}"
+  short_image="${image_name#*/}"
   short_image="${short_image#library/}"
-  unit_users="$(grep -rlsF -e "${image}" -e "${short_image}" "${QUADLET_UNIT_DIR}" 2>/dev/null \
+  unit_users="$(grep -rlsF -e "${image_name}" -e "${short_image}" "${QUADLET_UNIT_DIR}" 2>/dev/null \
     | grep -v "/${PROJECT_PREFIX}[^/]*$" | grep -v "/${PROJECT_PREFIX}[^/]*\.d/" \
     | xargs -r -n1 basename | paste -sd, - || true)"
   if [[ -n "${unit_users}" ]]; then

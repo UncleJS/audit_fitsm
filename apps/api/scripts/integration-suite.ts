@@ -313,6 +313,34 @@ const main = async () => {
   });
   await expectOk(trendsCsvRes, "trends csv");
 
+  // Opt-in UTF-8 BOM (bom=1) for Excel. Read bytes: Response.text() strips a leading BOM.
+  const startsWithBom = (bytes: Uint8Array) => bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+  const plainCsvRes = await fetch(`${apiBase}/audits/${auditId}/exports/csv?report=all`, {
+    headers: authHeaders(adminToken),
+  });
+  await expectOk(plainCsvRes, "audit csv without bom");
+  if (startsWithBom(new Uint8Array(await plainCsvRes.arrayBuffer()))) fail("default audit csv starts with a BOM");
+  const bomCsvRes = await fetch(`${apiBase}/audits/${auditId}/exports/csv?report=all&bom=1`, {
+    headers: authHeaders(adminToken),
+  });
+  await expectOk(bomCsvRes, "audit csv bom=1");
+  const bomBytes = new Uint8Array(await bomCsvRes.arrayBuffer());
+  if (!startsWithBom(bomBytes)) fail("audit csv bom=1 does not start with a UTF-8 BOM");
+  const bomText = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bomBytes);
+  if (bomText.indexOf("\uFEFF", 1) !== -1) fail("audit csv bom=1 has more than one BOM");
+  if (!bomText.includes("'=SUM(1,1)") || !bomText.includes("'@integration-proof")) {
+    fail("audit csv bom=1 did not neutralize spreadsheet formula cells");
+  }
+  const trendsBomRes = await fetch(`${apiBase}/orgs/${orgId}/exports/csv?report=trends&bom=1`, {
+    headers: authHeaders(adminToken),
+  });
+  await expectOk(trendsBomRes, "trends csv bom=1");
+  if (!startsWithBom(new Uint8Array(await trendsBomRes.arrayBuffer()))) fail("trends csv bom=1 has no BOM");
+  const badBomRes = await fetch(`${apiBase}/audits/${auditId}/exports/csv?report=all&bom=yes`, {
+    headers: authHeaders(adminToken),
+  });
+  await expectStatus(badBomRes, 400, "audit csv bom=yes");
+
   // pdf export + list + download
   const pdfRes = await fetch(`${apiBase}/audits/${auditId}/exports/pdf`, {
     method: "POST",
@@ -533,6 +561,7 @@ const main = async () => {
           "swagger docs csp",
           "csv neutralization",
           "csv exports",
+          "csv utf-8 bom option",
           "pdf exports",
           "pdf unicode text",
           "rbac admin",

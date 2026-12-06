@@ -39,6 +39,8 @@ export default function AuditsSection({
   actions: {
     onOpenAuditSheet: () => void;
     downloadTrendsCsv: () => void;
+    csvExcelBom: boolean;
+    setCsvExcelBom: (value: boolean) => void;
     nextStatusForQuickAction: (status: string) => "draft" | "in_progress" | "completed" | null;
     updateAuditStatus: (auditId: number, status: "draft" | "in_progress" | "completed") => void;
     quickActionLabel: (status: string) => string;
@@ -104,7 +106,7 @@ export default function AuditsSection({
             <option value="status_asc">Status</option>
           </select>
         </div>
-        <div className="flex items-end">
+        <div className="flex flex-col items-start justify-end gap-2">
           <Button
             variant="secondary"
             className="w-full xl:w-auto"
@@ -113,6 +115,15 @@ export default function AuditsSection({
           >
             Download trends CSV
           </Button>
+          <label className="flex items-center gap-2 text-xs text-muted">
+            <input
+              type="checkbox"
+              className="size-4 w-4 accent-primary"
+              checked={actions.csvExcelBom}
+              onChange={(event) => actions.setCsvExcelBom(event.target.checked)}
+            />
+            <span>Excel-compatible (UTF-8 BOM)</span>
+          </label>
         </div>
       </div>
 
