@@ -7,8 +7,13 @@ Requires=audit-fitsm-pod-pod.service audit-fitsm-db.service
 [Container]
 ContainerName=audit-fitsm-phpmyadmin
 Pod=audit-fitsm-pod.pod
-Image=docker.io/library/phpmyadmin:5.2.3
+Image=docker.io/library/phpmyadmin:5.2.3@sha256:fdc649bd0f1aeef696807e6fe26fb727ccb82aea8505cf2740719b0132ab4fcd
 Label=io.audit-fitsm.project=audit-fitsm
+NoNewPrivileges=true
+# The entrypoint writes/chowns /etc/phpmyadmin/config.*.inc.php as root, then Apache binds port 80
+# and drops to www-data; verified minimal set (without any one of these it fails or runs degraded).
+DropCapability=ALL
+AddCapability=CHOWN DAC_OVERRIDE SETUID SETGID NET_BIND_SERVICE
 Environment=TZ=UTC
 # Users log in with their own MariaDB credentials; no secrets are baked in.
 Environment=PMA_HOST=127.0.0.1

@@ -25,12 +25,13 @@ How Audit FitSM authenticates browsers, protects writes, authorizes org roles, l
 - [Files and exports](#files-and-exports)
 - [Network exposure](#network-exposure)
 - [Container hardening](#container-hardening)
+  - [Image pinning](#image-pinning)
 - [Secrets](#secrets)
 - [Known trade-offs](#known-trade-offs)
 
 ## Sessions
 
-Browser sessions are cookie-only. The cookie `audit_fitsm_session` carries a signed JWT and is set with `HttpOnly`, `SameSite=Strict`, `Path=/` and, in production and staging, `Secure`. The web UI never sees or stores the token; it calls the API with `credentials: "include"`. `Authorization: Bearer` headers are not accepted.
+Browser sessions are cookie-only. The cookie `audit_fitsm_session` carries a signed JWT and is set with `HttpOnly`, `SameSite=Strict`, `Path=/` and `Secure` as set by `SESSION_COOKIE_SECURE` (default `auto`: on for an HTTPS request, for `X-Forwarded-Proto=https` only with `TRUST_PROXY=1`, and always when `NODE_ENV` is `production` or `staging`; `1` always, `0` never; any other value fails at boot). It applies to setting and clearing the cookie. Behind a TLS-terminating proxy, set `TRUST_PROXY=1` or `SESSION_COOKIE_SECURE=1`. The web UI never sees or stores the token; it calls the API with `credentials: "include"`. `Authorization: Bearer` headers are not accepted.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -96,8 +97,10 @@ Each request checks the JWT's token version against `users.token_version`, then 
 ## Rate limits
 
 - Global, per `RATE_LIMIT_WINDOW_MS` (default `60000`), applied to every route:
-  - per client IP, method and normalized route: `RATE_LIMIT_MAX` requests (default `300`);
-  - per client IP across all routes: `RATE_LIMIT_IP_MAX` requests (default `1200`).
+  - per client source, method and matched route template: `RATE_LIMIT_MAX` requests (default `300`);
+  - per client source across all routes: `RATE_LIMIT_IP_MAX` requests (default `1200`).
+  - The client source is the IPv4 address or the IPv6 /64, the same unit the login limits use. The per-route bucket is keyed on Elysia's matched route template (for example `/audits/:auditId`), and all unmatched paths share one `<unmatched>` bucket per client source and method, so junk URLs cannot create buckets.
+  - Hook order: the IP-wide limit runs in `onRequest`, before body, size and CSRF checks. The per-route limit runs after routing and before the session lookup. 404s and parse failures are counted, so a flood of unknown URLs can get `429` instead of `404`.
 - Login, per `LOGIN_RATE_LIMIT_WINDOW_MS` (default 15 minutes):
   - per client IP: `LOGIN_RATE_LIMIT_IP_MAX` attempts (default `30`), counting every attempt;
   - per email address and client IP: `LOGIN_RATE_LIMIT_MAX` failed attempts (default `10`);
@@ -114,6 +117,16 @@ Each request checks the JWT's token version against `users.token_version`, then 
 ## Validation and errors
 
 Request bodies are validated with zod. Invalid payloads return `400`, duplicate keys and races return `409`, and any unhandled error returns a generic `500 {"error":"Internal server error"}`. Details are logged server-side (in UTC) and never sent to the client.
+
+### Request limits and strict input
+
+- Bodies are capped at `MAX_REQUEST_BODY_BYTES` (default 5 MiB); larger bodies get `413`.
+- Path IDs must be positive safe integers; anything else is a `400`.
+- Unknown reference values in a write return `400` and nothing is written.
+
+### Optimistic concurrency
+
+Assessments, detail responses and the conclusion each have an integer `row_version` (migration `0019`), bumped in the same statement as every update. Clients send `baseVersion` (`null` means no row yet; omitted means last write wins). Responses carry `version`, and a `409` conflict carries `currentVersion`. The deprecated `baseUpdatedUTC` / `currentUpdatedUTC` pair is kept for one release and is used only when `baseVersion` is absent. The old stamp compared milliseconds, so two commits in the same millisecond could look equal. See [api-surface.md](api-surface.md).
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -134,7 +147,7 @@ Request bodies are validated with zod. Invalid payloads return `400`, duplicate 
 
 - `script-src 'self' 'nonce-<random>' 'sha256-<theme script>' 'strict-dynamic'`: a fresh 16-byte nonce per request, passed to Next.js through the `x-nonce` request header. The inline theme script that applies the saved theme before first paint is allowed by its SHA-256 hash, computed from the same constant the layout renders.
 - `'unsafe-eval'` is added to `script-src` only when `NODE_ENV=development`, together with a `ws:`/`wss:` `connect-src` entry for hot reload.
-- `style-src 'self' 'unsafe-inline'` is a known trade-off: React and Radix set inline `style` attributes, and styles cannot run script.
+- Styles in production: `style-src 'self' 'nonce-<random>'`, `style-src-elem 'self' 'nonce-<random>'` and `style-src-attr 'unsafe-inline'`. Radix Dialog's injected `<style>` gets the nonce through `__webpack_nonce__` (`apps/web/app/components/layout/csp-nonce.tsx`). Dev keeps `'unsafe-inline'` for `<style>` elements, because hot reload and the dev overlay inject styles without a nonce. Older browsers without `-elem`/`-attr` fall back to `style-src` and block `style=""` attributes.
 - `connect-src 'self'` plus the API origin: `NEXT_PUBLIC_API_URL` when set, otherwise `<scheme>://<Host>:1261`, but only when the `Host` header names a host in `WEB_ALLOWED_HOSTS`; any other host gets `connect-src 'self'` only. `NEXT_PUBLIC_API_URL` always wins. `WEB_ALLOWED_HOSTS` is server-only: comma-separated hostnames, case-insensitive, no ports, IPv6 with or without brackets (default `127.0.0.1,localhost`). It is read at runtime, so restart the web server after changing it. `X-Forwarded-Proto` only picks `http` or `https` for an allowed host. A production server without `NEXT_PUBLIC_API_URL` logs a one-time warning. The hostname must be a plain DNS name or IP literal, so request headers cannot inject CSP syntax.
 - `default-src 'self'`, `img-src 'self' data: blob:`, `font-src 'self' data:`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'`, `form-action 'self'`.
 
@@ -158,7 +171,7 @@ The login page's `?next=` target goes through `safeNextPath` (`apps/web/app/lib/
 
 ## Files and exports
 
-PDF downloads resolve `file_path` under `EXPORTS_DIR` and reject `..`. CSV cells that look like spreadsheet formulas are prefixed with a quote.
+PDF downloads resolve `file_path` under `EXPORTS_DIR` and reject `..`. CSV cells that look like spreadsheet formulas are prefixed with a quote. CSV exports accept `bom=0|1` (default `0`); `1` prepends a UTF-8 BOM for Excel, and any other value returns `400`. The BOM sits before the header row, outside every cell.
 
 PDF generation is rate limited per user: `PDF_EXPORT_LIMIT` exports (default `5`) per `PDF_EXPORT_WINDOW_SEC` (default `300`), then `429` with `retry-after`. After each export only the newest `PDF_EXPORT_KEEP` PDFs per audit (default `10`, minimum `1`) are kept; older rows are archived and their files deleted.
 
@@ -172,7 +185,12 @@ Only the web (`127.0.0.1:1260`) and API (`127.0.0.1:1261`) ports are published, 
 
 ## Container hardening
 
-Both the dev (`quadlet/audit-fitsm-dev.container`) and DB (`quadlet/audit-fitsm-db.container`) units set `NoNewPrivileges=true` and `DropCapability=ALL`. The MariaDB unit adds back only `CHOWN SETUID SETGID DAC_OVERRIDE FOWNER`, which its entrypoint needs to chown the data directory and drop to the `mysql` user. The app runs as a non-root user inside rootless Podman.
+The dev (`quadlet/audit-fitsm-dev.container`), DB (`quadlet/audit-fitsm-db.container`) and phpMyAdmin (`quadlet/audit-fitsm-phpmyadmin.container`) units set `NoNewPrivileges=true` and `DropCapability=ALL`. The MariaDB unit adds back only `CHOWN SETUID SETGID DAC_OVERRIDE FOWNER`, which its entrypoint needs to chown the data directory and drop to the `mysql` user. The phpMyAdmin unit adds back only `CHOWN`, `DAC_OVERRIDE`, `SETUID`, `SETGID` and `NET_BIND_SERVICE`. The app runs as a non-root user inside rootless Podman.
+
+### Image pinning
+
+All third-party images are pinned by multi-arch index digest (`name:tag@sha256:...`) in the `Containerfile`, the Quadlet units and `scripts/common.sh`. To bump one, run `skopeo inspect --raw docker://<image>:<tag> | sha256sum`, check that the `mediaType` is an image index, then update all three places.
+
 [↑ Back to TOC](#table-of-contents)
 
 ## Secrets
@@ -194,7 +212,9 @@ The API refuses to start without `JWT_SECRET` and `DB_PASSWORD`, and rejects the
 - The per-email login lockout is limited to untrusted sources: an attacker can still exhaust the failed-attempt buckets for an email from sources that user has never signed in from, which blocks only those sources. A user who has signed in within `LOGIN_TRUSTED_SOURCE_RETENTION_DAYS` from the same source (IPv4 address or IPv6 /64) is not blocked by the global per-email backstop.
 - The general per-request rate limiter is held in memory, per API instance; it resets on restart. Login and PDF export buckets are in MariaDB (see [Rate limits](#rate-limits)).
 - Behind a reverse proxy, set `NEXT_PUBLIC_API_URL`. Otherwise the CSP `connect-src` is derived from the `Host` header only for hosts in `WEB_ALLOWED_HOSTS`, and other hosts get `'self'` only, so the browser cannot reach the API.
-- `style-src` allows `'unsafe-inline'` (see [Web Content-Security-Policy](#web-content-security-policy)).
+- `style-src-attr` allows `'unsafe-inline'` in production, and dev also allows it for `<style>` elements (see [Web Content-Security-Policy](#web-content-security-policy)).
+- The workspace lists are not virtualized: the FitSM-6 catalog is fixed at 21 processes and 82 requirements per audit, panels collapse and activity is capped at 100 events. Virtualizing would break find-in-page, jump navigation and focus during autosave.
+- The footer "Source" link points to `NEXT_PUBLIC_SOURCE_URL` (default `https://github.com/UncleJS/audit_fitsm`, `http(s)` only), for AGPL-3.0 section 13.
 
 [↑ Back to TOC](#table-of-contents)
 

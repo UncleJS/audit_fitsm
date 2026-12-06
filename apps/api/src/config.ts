@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 UncleJS
 import { parsePositiveNumber } from "./env";
+import { parseSessionCookieSecure } from "./session-cookie";
 
 const readEnv = (name: string, fallback?: string): string => {
   const value = process.env[name] ?? fallback;
@@ -25,6 +26,11 @@ export const config = {
   jwtTtlSec: Math.max(60, envNumber("JWT_TTL_SEC", 900)),
   /** Absolute session lifetime from login; refresh cannot extend a session past it. */
   sessionMaxAgeSec: Math.max(60, envNumber("SESSION_MAX_AGE_SEC", 43200)),
+  /**
+   * `Secure` on the session cookie: "auto" (HTTPS requests, X-Forwarded-Proto only with TRUST_PROXY=1, and always
+   * in production/staging), "1" always, "0" never.
+   */
+  sessionCookieSecure: parseSessionCookieSecure(process.env.SESSION_COOKIE_SECURE),
   /** Largest accepted request body; larger bodies get 413. */
   maxRequestBodyBytes: Math.floor(envNumber("MAX_REQUEST_BODY_BYTES", 5 * 1024 * 1024)),
   pdfExport: {
@@ -38,9 +44,9 @@ export const config = {
   trustProxy: process.env.TRUST_PROXY === "1",
   rateLimit: {
     windowMs: envNumber("RATE_LIMIT_WINDOW_MS", 60000),
-    /** Requests per client IP, method and normalized route per window. */
+    /** Requests per client source (IPv4 address or IPv6 /64), method and matched route template per window. */
     maxRequests: envNumber("RATE_LIMIT_MAX", 300),
-    /** Requests per client IP across all routes per window. */
+    /** Requests per client source (IPv4 address or IPv6 /64) across all routes per window. */
     maxRequestsPerIp: envNumber("RATE_LIMIT_IP_MAX", 1200),
     maxBuckets: envNumber("RATE_LIMIT_MAX_BUCKETS", 10000),
     /** How often expired protected buckets (MariaDB) and stale trusted login sources are purged. */

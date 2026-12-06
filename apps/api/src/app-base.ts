@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 UncleJS
 import { jwt } from "@elysiajs/jwt";
-import Elysia, { ParseError } from "elysia";
-import { checkRequestRateLimit, normalizeRoutePath, setRateLimitMaxBuckets } from "./rate-limit";
+import Elysia, { ParseError, status } from "elysia";
+import {
+  checkIpRequestRateLimit,
+  checkRouteRequestRateLimit,
+  setRateLimitMaxBuckets,
+  UNMATCHED_ROUTE,
+} from "./rate-limit";
+import { applySessionCookieSecure, sessionCookieSecure } from "./session-cookie";
 import { authTimeOf, isPastSessionMaxAge } from "./session-lifetime";
 import type { AuthPayload, RowDataPacket } from "./support";
 import {
@@ -21,6 +27,7 @@ import {
   readSessionCookie,
   unauthorized,
 } from "./support";
+import type { RateLimitResult } from "./types";
 import { contentLengthExceeds, invalidIdParams, PayloadTooLargeError, readBodyTextWithLimit } from "./validation";
 
 const SWAGGER_UI_VERSION = "5.17.14";
@@ -58,7 +65,38 @@ export const applySecurityHeaders = (set: HeaderSet, request: Request): void => 
   }
 };
 
+/** Finalizes `Secure` on a session cookie this response sets or clears (SESSION_COOKIE_SECURE). */
+const finalizeSessionCookie = (set: HeaderSet, request: Request): void => {
+  if (set.headers["set-cookie"] === undefined) return;
+  applySessionCookieSecure(set.headers, sessionCookieSecure(request, config.sessionCookieSecure, config.trustProxy));
+};
+
 const payloadTooLarge = { error: "Payload too large" };
+
+const rateLimitExceeded = { error: "Rate limit exceeded" };
+
+/** Sets 429 and Retry-After on `set` and returns the body; used where a plain return ends the request. */
+const rateLimited = (set: HeaderSet & { status?: number | string }, rate: RateLimitResult) => {
+  set.status = 429;
+  set.headers["retry-after"] = String(rate.retryAfterSec ?? 1);
+  return rateLimitExceeded;
+};
+
+type RouteLimitContext = {
+  request: Request;
+  server: Parameters<typeof clientAddress>[1];
+  /** Elysia's matched route template (e.g. `/audits/:auditId`); undefined when no route matched. */
+  route?: unknown;
+};
+
+/** Counts the request in its per-route bucket: the matched route template, or one shared bucket for 404s. */
+const checkRouteLimit = ({ request, server, route }: RouteLimitContext): RateLimitResult =>
+  checkRouteRequestRateLimit(
+    clientAddress(request, server, config.trustProxy),
+    request.method,
+    typeof route === "string" && route !== "" ? route : UNMATCHED_ROUTE,
+    config.rateLimit,
+  );
 
 const errorCodeOf = (error: unknown): { code?: string; errno?: number } =>
   error && typeof error === "object" ? (error as { code?: string; errno?: number }) : {};
@@ -91,15 +129,13 @@ export const createAppBase = () => {
         return "";
       }
 
-      const ip = clientAddress(request, server, config.trustProxy);
+      // Rate limits come in two steps. The IP-wide bucket is checked here, before routing and before any body is
+      // read. The per-route bucket needs Elysia's matched route template, which only exists after routing, so it is
+      // checked in onTransform below (and for unmatched paths and bodies that fail to parse, in onError).
       const method = request.method.toUpperCase();
-      const route = normalizeRoutePath(new URL(request.url).pathname);
-      const rate = checkRequestRateLimit(ip, method, route, config.rateLimit);
-
+      const rate = checkIpRequestRateLimit(clientAddress(request, server, config.trustProxy), config.rateLimit);
       if (!rate.allowed) {
-        set.status = 429;
-        set.headers["retry-after"] = String(rate.retryAfterSec ?? 1);
-        return { error: "Rate limit exceeded" };
+        return rateLimited(set, rate);
       }
 
       // Declared oversized bodies are refused before anything reads them. Bodies without a Content-Length are
@@ -134,6 +170,18 @@ export const createAppBase = () => {
       }
       return text;
     })
+    .onTransform(({ request, server, route, set }) => {
+      // Runs after routing and body parsing (bodies are size-capped and the IP-wide bucket was already checked in
+      // onRequest), but before validation, the session lookup in derive (registered below, so it runs later) and
+      // the handler. Keyed on the route template, so junk or ID-varying paths share one bucket per route.
+      const rate = checkRouteLimit({ request, server, route });
+      if (!rate.allowed) {
+        set.headers["retry-after"] = String(rate.retryAfterSec ?? 1);
+        // A transform hook ends the request only by returning a status response. Elysia's runtime honours that
+        // (covered by app-base.test.ts), but TransformHandler is typed to return void, hence the cast.
+        return status(429, rateLimitExceeded) as unknown as undefined;
+      }
+    })
     .onBeforeHandle(({ params, set }) => {
       // Every numeric path ID must be a positive safe integer; anything else is a client error, not a 500.
       if (invalidIdParams(params as Record<string, unknown>).length) {
@@ -143,17 +191,31 @@ export const createAppBase = () => {
     })
     .onAfterHandle(({ set, request }) => {
       applySecurityHeaders(set, request);
+      finalizeSessionCookie(set, request);
     })
-    .onError(({ code, error, set, request }) => {
+    .onError(({ code, error, set, request, server, route }) => {
       applySecurityHeaders(set, request);
+      finalizeSessionCookie(set, request);
+
+      const payloadTooLargeInParse =
+        error instanceof PayloadTooLargeError || (error as { cause?: unknown })?.cause instanceof PayloadTooLargeError;
+      if (payloadTooLargeInParse) {
+        // The rest of the body is unread on the socket; reusing the connection would stall the client's next request.
+        set.headers.connection = "close";
+      }
+
+      // These errors happen before onTransform, so the request has not been counted in a per-route bucket yet.
+      // Unmatched paths (404) all share one bucket per client source and method; failed parses use their route.
+      if (code === "NOT_FOUND" || code === "PARSE" || payloadTooLargeInParse) {
+        const rate = checkRouteLimit({ request, server, route: code === "NOT_FOUND" ? undefined : route });
+        if (!rate.allowed) {
+          return rateLimited(set, rate);
+        }
+      }
 
       // Errors thrown while parsing reach here wrapped in Elysia's ParseError, with the original as `cause`.
-      if (
-        error instanceof PayloadTooLargeError ||
-        (error as { cause?: unknown })?.cause instanceof PayloadTooLargeError
-      ) {
+      if (payloadTooLargeInParse) {
         set.status = 413;
-        set.headers.connection = "close";
         return payloadTooLarge;
       }
       if (code === "NOT_FOUND") {

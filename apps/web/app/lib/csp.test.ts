@@ -124,6 +124,25 @@ describe("buildCsp", () => {
     expect(csp).toContain("connect-src 'self' http://h:1261");
   });
 
+  it("allows inline <style> elements in production only by nonce", () => {
+    const csp = buildCsp(base);
+    expect(csp).toContain("style-src 'self' 'nonce-abc';");
+    expect(csp).toContain("style-src-elem 'self' 'nonce-abc';");
+    expect(csp).toContain("style-src-attr 'unsafe-inline';");
+    const elem = csp.split("; ").find((directive) => directive.startsWith("style-src-elem "));
+    expect(elem).not.toContain("unsafe-inline");
+    const fallback = csp.split("; ").find((directive) => directive.startsWith("style-src "));
+    expect(fallback).not.toContain("unsafe-inline");
+  });
+
+  it("allows inline <style> elements in development without a nonce, which would disable 'unsafe-inline'", () => {
+    const csp = buildCsp({ ...base, dev: true });
+    expect(csp).toContain("style-src 'self' 'unsafe-inline';");
+    expect(csp).toContain("style-src-elem 'self' 'unsafe-inline';");
+    expect(csp).toContain("style-src-attr 'unsafe-inline';");
+    expect(csp).not.toMatch(/style-src[^;]*'nonce-/);
+  });
+
   it("allows eval only in development", () => {
     expect(buildCsp(base)).not.toContain("unsafe-eval");
     expect(buildCsp({ ...base, dev: true })).toContain("'unsafe-eval'");

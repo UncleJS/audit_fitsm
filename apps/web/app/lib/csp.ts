@@ -129,12 +129,23 @@ export const buildCsp = ({ nonce, themeHash, apiOrigin, dev, pageHost }: CspOpti
   const connectSrc = ["'self'"];
   if (apiOrigin) connectSrc.push(apiOrigin);
   if (dev && pageHost) connectSrc.push(`ws://${pageHost}`, `wss://${pageHost}`);
+  // <style> elements: production needs the nonce only (Next.js serves CSS as <link>; Radix Dialog's
+  // scroll lock injects a <style> tagged via __webpack_nonce__, see components/layout/csp-nonce.tsx).
+  // Dev keeps 'unsafe-inline' without a nonce (a nonce would disable it) for webpack style-loader HMR
+  // and the Next.js dev overlay, which inject <style> elements without a nonce.
+  const styleElem = dev ? ["'self'", "'unsafe-inline'"] : ["'self'", `'nonce-${nonce}'`];
 
   return [
     "default-src 'self'",
     `script-src ${scriptSrc.join(" ")}`,
-    // React and Radix set inline style attributes; styles cannot run code.
-    "style-src 'self' 'unsafe-inline'",
+    // Fallback for browsers without style-src-elem/-attr (Chrome < 75, Firefox < 108, Safari < 15.4):
+    // the element policy, so they block inline style attributes rather than gain 'unsafe-inline'.
+    `style-src ${styleElem.join(" ")}`,
+    `style-src-elem ${styleElem.join(" ")}`,
+    // style="" attributes (server-rendered React style props, Next.js built-in error pages) cannot run
+    // script or load resources beyond img-src/font-src; React's client-side style updates use the
+    // CSSOM, which CSP does not restrict.
+    "style-src-attr 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self' data:",
     `connect-src ${connectSrc.join(" ")}`,

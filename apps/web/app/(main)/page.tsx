@@ -15,6 +15,7 @@ import PageSection from "../components/layout/page-section";
 import PageShell from "../components/layout/page-shell";
 import { Button } from "../components/ui/button";
 import { apiBaseUrl, apiErrorMessage, apiFetch, downloadFile, isAbortError, NETWORK_ERROR_MESSAGE } from "../lib/api";
+import { csvExportPath, readCsvBomPreference, saveCsvBomPreference } from "../lib/csv-download";
 import { localDateString } from "../lib/date-format";
 import {
   aggregateTrendsByAudit,
@@ -39,6 +40,7 @@ export default function HomePage() {
   const [clientsError, setClientsError] = useState("");
   const [clients, setClients] = useState<ClientRow[]>([]);
   const [selectedClientId, setSelectedClientId] = useState<number | null>(null);
+  const [csvExcelBom, setCsvExcelBom] = useState(false);
   const [audits, setAudits] = useState<AuditRow[]>([]);
   const [trendRows, setTrendRows] = useState<TrendRow[]>([]);
   const [clientDataError, setClientDataError] = useState("");
@@ -124,6 +126,11 @@ export default function HomePage() {
     }
     setClientDataError([...new Set(errors.filter(Boolean))].join(" "));
   };
+
+  // The Excel BOM option is shared with the audit page and read after mount (same first render on both sides).
+  useEffect(() => {
+    setCsvExcelBom(readCsvBomPreference());
+  }, []);
 
   useEffect(() => {
     setNewAuditDate(localDateString());
@@ -246,6 +253,11 @@ export default function HomePage() {
     }
   };
 
+  const changeCsvExcelBom = (value: boolean) => {
+    setCsvExcelBom(value);
+    saveCsvBomPreference(value);
+  };
+
   const downloadTrendsCsv = async () => {
     setMessage("");
     if (!selectedClientId) {
@@ -255,7 +267,7 @@ export default function HomePage() {
 
     try {
       await downloadFile(
-        `/orgs/${selectedClientId}/exports/csv?report=trends`,
+        csvExportPath(`/orgs/${selectedClientId}/exports/csv?report=trends`, csvExcelBom),
         `org-${selectedClientId}-trends.csv`,
         "CSV download failed.",
       );
@@ -375,6 +387,8 @@ export default function HomePage() {
         table={{ filteredAudits, selectedClientId, statusSavingByAuditId }}
         actions={{
           downloadTrendsCsv,
+          csvExcelBom,
+          setCsvExcelBom: changeCsvExcelBom,
           nextStatusForQuickAction,
           updateAuditStatus,
           quickActionLabel,

@@ -78,17 +78,42 @@ export const checkRateLimit = (key: string, windowMs: number, maxRequests: numbe
   return { allowed: true };
 };
 
-type RequestLimits = {
+export type RequestLimits = {
   windowMs: number;
-  /** Requests per client IP, method and normalized route. */
+  /** Requests per client source, method and matched route template. */
   maxRequests: number;
-  /** Requests per client IP across all routes. */
+  /** Requests per client source across all routes. */
   maxRequestsPerIp: number;
 };
 
+/** Route key shared by every request that matched no route (404), so junk paths cannot mint fresh buckets. */
+export const UNMATCHED_ROUTE = "<unmatched>";
+
+// Both general buckets are keyed on the client source (IPv4 address or IPv6 /64, see clientSourceOf), the same
+// source the login limits use. Otherwise an IPv6 client could rotate addresses inside its /64 for fresh buckets.
+const ipWideKey = (ip: string): string => `ip-all:${clientSourceOf(ip)}`;
+const routeKey = (ip: string, method: string, route: string): string =>
+  `route:${clientSourceOf(ip)}|${method.toUpperCase()}|${route}`;
+
+/** IP-wide bucket over all routes (checked first, before the route is resolved). */
+export const checkIpRequestRateLimit = (ip: string, limits: RequestLimits): RateLimitResult =>
+  checkRateLimit(ipWideKey(ip), limits.windowMs, limits.maxRequestsPerIp);
+
 /**
- * General request limiter: one IP-wide bucket over all routes plus one bucket per IP, method and route.
+ * Per-route bucket per client source and method. `route` must be the matched route template (e.g.
+ * `/audits/:auditId`), or UNMATCHED_ROUTE for requests that matched no route, never the raw request path.
+ */
+export const checkRouteRequestRateLimit = (
+  ip: string,
+  method: string,
+  route: string,
+  limits: RequestLimits,
+): RateLimitResult => checkRateLimit(routeKey(ip, method, route), limits.windowMs, limits.maxRequests);
+
+/**
+ * General request limiter: one IP-wide bucket over all routes plus one bucket per source, method and route.
  * Both live in the evicting in-memory map. The IP-wide bucket is checked first so a blocked client stops there.
+ * The app checks the two separately (the route template is only known after routing); this is the combined form.
  */
 export const checkRequestRateLimit = (
   ip: string,
@@ -96,9 +121,9 @@ export const checkRequestRateLimit = (
   route: string,
   limits: RequestLimits,
 ): RateLimitResult => {
-  const ipWide = checkRateLimit(`ip-all:${ip}`, limits.windowMs, limits.maxRequestsPerIp);
+  const ipWide = checkIpRequestRateLimit(ip, limits);
   if (!ipWide.allowed) return ipWide;
-  return checkRateLimit(`${ip}:${method}:${route}`, limits.windowMs, limits.maxRequests);
+  return checkRouteRequestRateLimit(ip, method, route, limits);
 };
 
 setInterval(() => {
@@ -336,11 +361,12 @@ const ipv6Groups = (address: string): number[] | null => {
 };
 
 /**
- * The client "source" used for login limits and login trust: the IPv4 address as is, or the /64 prefix of an
- * IPv6 address (one subscriber usually holds a whole /64 and rotates addresses inside it). IPv4-mapped IPv6
- * addresses count as their IPv4 address. Anything unparseable is used verbatim.
+ * The client "source" used for every IP-keyed limit (general request limiter, login limits) and login trust: the
+ * IPv4 address as is, or the /64 prefix of an IPv6 address (one subscriber usually holds a whole /64 and rotates
+ * addresses inside it). IPv4-mapped IPv6 addresses count as their IPv4 address. Anything unparseable is used
+ * verbatim.
  */
-export const loginSourceOf = (ip: string): string => {
+export const clientSourceOf = (ip: string): string => {
   let address = ip.trim().toLowerCase();
   if (address.startsWith("[") && address.endsWith("]")) address = address.slice(1, -1);
   const zone = address.indexOf("%");
@@ -355,6 +381,9 @@ export const loginSourceOf = (ip: string): string => {
     .map((group) => group.toString(16))
     .join(":")}::/64`;
 };
+
+/** The login limits and login trust use the same client source as the general limiter. */
+export const loginSourceOf = clientSourceOf;
 
 /** HMAC-SHA256 of the login source with a server secret; this is what login_trusted_sources stores. */
 export const loginSourceHash = (ip: string, secret: string): string =>
@@ -433,8 +462,7 @@ export const recordLoginSuccess = async (
 
 /**
  * True for any path segment the API could read as a number ("12", "0x1", "1e3", " 1", "%31"), so numeric
- * variants of one ID share the ":id" bucket. Non-numeric junk segments still get their own per-route bucket;
- * the per-IP bucket bounds those, and the bucket map is capped (maxBuckets).
+ * variants of one ID collapse to ":id".
  */
 const isNumericLikeSegment = (segment: string): boolean => {
   if (segment === "") return false;
@@ -450,8 +478,9 @@ const isNumericLikeSegment = (segment: string): boolean => {
 };
 
 /**
- * Collapses IDs in a path so every audit/org/assessment shares one bucket per route template,
- * e.g. `/audits/12/assessments` becomes `/audits/:id/assessments`.
+ * Collapses IDs in a path, e.g. `/audits/12/assessments` becomes `/audits/:id/assessments`.
+ * The request limiter no longer uses it (it keys on Elysia's matched route template, so junk segments cannot
+ * create buckets); it is kept as a path helper with its own tests.
  */
 export const normalizeRoutePath = (pathname: string): string => {
   const segments = pathname.split("/").map((segment) => (isNumericLikeSegment(segment) ? ":id" : segment));

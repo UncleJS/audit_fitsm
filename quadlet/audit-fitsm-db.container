@@ -7,7 +7,7 @@ Requires=audit-fitsm-pod-pod.service
 [Container]
 ContainerName=audit-fitsm-db
 Pod=audit-fitsm-pod.pod
-Image=docker.io/library/mariadb:12.3
+Image=docker.io/library/mariadb:12.3@sha256:627879448e584e4483ca080e2278c504e222324a745185b4e313a4e9a5ae3bba
 Label=io.audit-fitsm.project=audit-fitsm
 NoNewPrivileges=true
 # The MariaDB entrypoint chowns its datadir and drops to the mysql user; keep only what that needs.

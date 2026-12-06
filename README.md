@@ -324,7 +324,7 @@ See [docs/development-runtime.md](docs/development-runtime.md) for the full work
 
 ## Authentication and authorization
 
-- The browser session is a cookie only (`HttpOnly`, `SameSite=Strict`, `Secure` in production and staging) carrying a signed JWT. Bearer tokens are not accepted, and login returns `{ ok: true, expiresInSec }` with no token in the body.
+- The browser session is a cookie only (`HttpOnly`, `SameSite=Strict`, and `Secure` per `SESSION_COOKIE_SECURE`) carrying a signed JWT. Bearer tokens are not accepted, and login returns `{ ok: true, expiresInSec }` with no token in the body.
 - The web UI calls `POST /auth/refresh` about every 5 minutes while the user is active. `POST /auth/logout` ends all of that user's sessions everywhere.
 - Every non-GET/HEAD/OPTIONS request, including login and logout, must send `x-audit-fitsm: 1`, otherwise the API answers `403`.
 - Roles are loaded from the database on each request; role and password changes revoke existing sessions.
@@ -342,6 +342,8 @@ Related settings (reference in `.env.example`, parsed in `apps/api/src/config.ts
 | `LOGIN_TRUSTED_SOURCE_RETENTION_DAYS` | `90` | Days a source (IPv4 address or IPv6 /64) stays trusted after a successful login; trusted sources are not blocked by the global per-email backstop. |
 | `RATE_LIMIT_PURGE_INTERVAL_SEC` | `300` | How often expired login/PDF rate-limit rows are purged from MariaDB (`rate_limit_buckets`). Login and PDF buckets persist across API restarts; rotating `JWT_SECRET` resets them. |
 | `WEB_ALLOWED_HOSTS` | `127.0.0.1,localhost` | Web server only, read at runtime (restart after changes). Comma-separated hostnames (no ports) allowed to derive the CSP API origin from the `Host` header when `NEXT_PUBLIC_API_URL` is unset; other hosts get `connect-src 'self'` only. |
+| `SESSION_COOKIE_SECURE` | `auto` | `auto`, `1` or `0`; any other value fails at boot. `auto` sets `Secure` on an HTTPS request, on `X-Forwarded-Proto=https` only with `TRUST_PROXY=1`, or always when `NODE_ENV` is `production` or `staging`. `1` always sets it, `0` never. It applies to setting and clearing the cookie. Behind a TLS-terminating proxy, set `TRUST_PROXY=1` or `SESSION_COOKIE_SECURE=1`. |
+| `NEXT_PUBLIC_SOURCE_URL` | `https://github.com/UncleJS/audit_fitsm` | Web only, inlined at build time. Target of the "Source" link in the site footer (AGPL-3.0 section 13). Must be an absolute `http(s)` URL; anything else falls back to the default. |
 
 See [docs/security-model.md](docs/security-model.md).
 

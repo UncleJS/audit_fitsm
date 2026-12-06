@@ -130,16 +130,22 @@
                 "fieldKey": {
                   "type": "string"
                 },
+                "currentVersion": {
+                  "type": ["integer", "null"],
+                  "minimum": 1,
+                  "description": "The row's current version (null = no row stored). Send it back as baseVersion."
+                },
                 "currentUpdatedUTC": {
                   "type": ["string", "null"],
                   "format": "date-time",
-                  "description": "ISO 8601 UTC with milliseconds and Z (e.g. 2026-11-08T14:05:09.123Z)"
+                  "deprecated": true,
+                  "description": "Deprecated (kept for one release): ISO 8601 UTC with milliseconds and Z. Use currentVersion."
                 }
               }
             }
           }
         },
-        "description": "Nothing was written; reload and retry with the current updatedAt."
+        "description": "Nothing was written; reload and retry with the current version."
       }
     },
     "parameters": {
@@ -851,7 +857,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Rows actually changed and the new updatedAt per item",
+            "description": "Rows actually changed and the new updatedAt and version per item",
             "content": {
               "application/json": {
                 "schema": {
@@ -872,6 +878,11 @@
                             "type": ["string", "null"],
                             "format": "date-time",
                             "description": "ISO 8601 UTC with milliseconds and Z (e.g. 2026-11-08T14:05:09.123Z)"
+                          },
+                          "version": {
+                            "type": ["integer", "null"],
+                            "minimum": 1,
+                            "description": "The row's new version; send it as baseVersion on the next save"
                           }
                         }
                       }
@@ -942,10 +953,17 @@
                           "type": ["string", "null"],
                           "description": "Omit to keep, null to clear"
                         },
+                        "baseVersion": {
+                          "type": ["integer", "null"],
+                          "minimum": 1,
+                          "maximum": 4294967295,
+                          "description": "Optimistic concurrency: the row version the client last saw (null = no row yet). A mismatch returns 409 and writes nothing. Omit for last-write-wins."
+                        },
                         "baseUpdatedUTC": {
                           "type": ["string", "null"],
                           "format": "date-time",
-                          "description": "Optimistic concurrency: the updatedAt the client last saw (null = no row yet). Omit for last-write-wins."
+                          "deprecated": true,
+                          "description": "Deprecated fallback (one release): the updatedAt the client last saw (null = no row yet). Used only when baseVersion is absent; cannot tell apart two writes in the same millisecond."
                         }
                       }
                     }
@@ -1123,7 +1141,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Detail fields with responses; each row includes updatedAt (ISO 8601 UTC, ms) for baseUpdatedUTC"
+            "description": "Detail fields with responses; each row includes version (send back as baseVersion) and updatedAt (ISO 8601 UTC, ms)"
           },
           "400": {
             "$ref": "#/components/responses/InvalidId"
@@ -1152,7 +1170,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Rows actually changed and the new updatedAt per item",
+            "description": "Rows actually changed and the new updatedAt and version per item",
             "content": {
               "application/json": {
                 "schema": {
@@ -1173,6 +1191,11 @@
                             "type": ["string", "null"],
                             "format": "date-time",
                             "description": "ISO 8601 UTC with milliseconds and Z (e.g. 2026-11-08T14:05:09.123Z)"
+                          },
+                          "version": {
+                            "type": ["integer", "null"],
+                            "minimum": 1,
+                            "description": "The row's new version; send it as baseVersion on the next save"
                           }
                         }
                       }
@@ -1239,10 +1262,17 @@
                           "type": ["string", "null"],
                           "description": "Omit to keep, null to clear"
                         },
+                        "baseVersion": {
+                          "type": ["integer", "null"],
+                          "minimum": 1,
+                          "maximum": 4294967295,
+                          "description": "Optimistic concurrency: the row version the client last saw (null = no row yet). A mismatch returns 409 and writes nothing. Omit for last-write-wins."
+                        },
                         "baseUpdatedUTC": {
                           "type": ["string", "null"],
                           "format": "date-time",
-                          "description": "Optimistic concurrency: the updatedAt the client last saw (null = no row yet). Omit for last-write-wins."
+                          "deprecated": true,
+                          "description": "Deprecated fallback (one release): the updatedAt the client last saw (null = no row yet). Used only when baseVersion is absent; cannot tell apart two writes in the same millisecond."
                         }
                       }
                     }
@@ -1271,7 +1301,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Conclusion payload, including updatedAt (ISO 8601 UTC, ms)"
+            "description": "Conclusion payload, including version (send back as baseVersion; null = no row yet) and updatedAt (ISO 8601 UTC, ms)"
           },
           "400": {
             "$ref": "#/components/responses/InvalidId"
@@ -1313,6 +1343,11 @@
                       "type": ["string", "null"],
                       "format": "date-time",
                       "description": "ISO 8601 UTC with milliseconds and Z (e.g. 2026-11-08T14:05:09.123Z)"
+                    },
+                    "version": {
+                      "type": ["integer", "null"],
+                      "minimum": 1,
+                      "description": "The conclusion's new version; send it as baseVersion on the next save"
                     }
                   }
                 }
@@ -1346,10 +1381,17 @@
                     "type": ["string", "null"],
                     "description": "Omit to keep (no write), null to clear"
                   },
+                  "baseVersion": {
+                    "type": ["integer", "null"],
+                    "minimum": 1,
+                    "maximum": 4294967295,
+                    "description": "Optimistic concurrency: the conclusion version the client last saw (null = no row yet). A mismatch returns 409 and writes nothing. Omit for last-write-wins."
+                  },
                   "baseUpdatedUTC": {
                     "type": ["string", "null"],
                     "format": "date-time",
-                    "description": "Optimistic concurrency: the updatedAt the client last saw (null = no row yet). Omit for last-write-wins."
+                    "deprecated": true,
+                    "description": "Deprecated fallback (one release): the updatedAt the client last saw (null = no row yet). Used only when baseVersion is absent."
                   }
                 }
               }
@@ -1375,7 +1417,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Workspace payload. Requirements and detail rows carry updatedAt; conclusion.updatedAt and conclusionUpdatedAt carry the conclusion's. Send these back as baseUpdatedUTC."
+            "description": "Workspace payload. Requirements and detail rows carry version and updatedAt; conclusion.version / conclusionVersion and conclusion.updatedAt / conclusionUpdatedAt carry the conclusion's. Send the versions back as baseVersion (null = no row yet)."
           },
           "400": {
             "$ref": "#/components/responses/InvalidId"
@@ -1436,6 +1478,17 @@
               "type": "string",
               "enum": ["all", "certification", "gaps"]
             }
+          },
+          {
+            "name": "bom",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": ["0", "1", "true", "false"],
+              "default": "0"
+            },
+            "description": "Opt-in: 1 prepends a UTF-8 byte order mark (U+FEFF) so Excel opens the file as UTF-8. Default output has no BOM. Other values return 400."
           }
         ],
         "responses": {
@@ -1473,6 +1526,17 @@
               "type": "string",
               "enum": ["trends"]
             }
+          },
+          {
+            "name": "bom",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": ["0", "1", "true", "false"],
+              "default": "0"
+            },
+            "description": "Opt-in: 1 prepends a UTF-8 byte order mark (U+FEFF) so Excel opens the file as UTF-8. Default output has no BOM. Other values return 400."
           }
         ],
         "responses": {

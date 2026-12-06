@@ -11,8 +11,8 @@ export type ConflictRow = {
   label: string;
   /** The other person's saved version (same shape as the local edit). */
   serverValue: any;
-  /** Updated instant of the server version; sent as the base when overwriting. */
-  serverUpdatedUTC: string | null | undefined;
+  /** Row version of the server's copy; sent as the base (baseVersion) when overwriting. */
+  serverVersion: number | null | undefined;
 };
 
 export type ConflictSectionName = "assessments" | "details" | "conclusion";

@@ -238,43 +238,47 @@ describe("concurrency helpers", () => {
     expect(parseConflicts(null, "fieldKey")).toBeNull();
     expect(
       parseConflicts(
-        { conflicts: [{ requirementCode: "PR2.1", currentUpdatedUTC: "2026-12-04 10:00:00" }, { bogus: 1 }, null] },
+        {
+          conflicts: [
+            { requirementCode: "PR2.1", currentVersion: 4, currentUpdatedUTC: "2026-12-04T10:00:00.000Z" },
+            { bogus: 1 },
+            null,
+          ],
+        },
         "requirementCode",
       ),
-    ).toEqual([{ key: "PR2.1", currentUpdatedUTC: "2026-12-04T10:00:00.000Z" }]);
-    expect(parseConflicts({ conflicts: [{ currentUpdatedUTC: null }] }, null)).toEqual([
-      { key: SINGLE_ROW_KEY, currentUpdatedUTC: null },
+    ).toEqual([{ key: "PR2.1", currentVersion: 4 }]);
+    expect(parseConflicts({ conflicts: [{ currentVersion: null, currentUpdatedUTC: null }] }, null)).toEqual([
+      { key: SINGLE_ROW_KEY, currentVersion: null },
     ]);
   });
 
-  it("takes returned stamps after a save and omits bases it cannot confirm", () => {
+  it("takes returned versions after a save and omits bases it cannot confirm", () => {
     const bases = basesAfterSave(
       {
         items: [
-          { fieldKey: "a", updatedAt: "2026-12-04T10:00:00Z" },
-          { fieldKey: "zzz", updatedAt: "2026-12-04T10:00:00Z" },
+          { fieldKey: "a", updatedAt: "2026-12-04T10:00:00Z", version: 3 },
+          { fieldKey: "b", updatedAt: "2026-12-04T10:00:00Z" },
+          { fieldKey: "zzz", updatedAt: "2026-12-04T10:00:00Z", version: 9 },
         ],
       },
       "fieldKey",
       ["a", "b"],
     );
     expect([...bases.entries()]).toEqual([
-      ["a", "2026-12-04T10:00:00.000Z"],
+      ["a", 3],
       ["b", undefined],
     ]);
     expect(basesAfterSave({ ok: true }, null, [SINGLE_ROW_KEY]).get(SINGLE_ROW_KEY)).toBeUndefined();
-    expect(basesAfterSave({ updatedAt: "2026-12-04 10:00:00" }, null, [SINGLE_ROW_KEY]).get(SINGLE_ROW_KEY)).toBe(
-      "2026-12-04T10:00:00.000Z",
-    );
+    const stampOnly = basesAfterSave({ updatedAt: "2026-12-04 10:00:00" }, null, [SINGLE_ROW_KEY]);
+    expect(stampOnly.get(SINGLE_ROW_KEY)).toBeUndefined();
+    expect(basesAfterSave({ version: 2 }, null, [SINGLE_ROW_KEY]).get(SINGLE_ROW_KEY)).toBe(2);
   });
 
   it("adds the base only when known", () => {
     expect(withBase({ fieldKey: "a" }, undefined)).toEqual({ fieldKey: "a" });
-    expect(withBase({ fieldKey: "a" }, null)).toEqual({ fieldKey: "a", baseUpdatedUTC: null });
-    expect(withBase({ fieldKey: "a" }, "2026-12-04T10:00:00.000Z")).toEqual({
-      fieldKey: "a",
-      baseUpdatedUTC: "2026-12-04T10:00:00.000Z",
-    });
+    expect(withBase({ fieldKey: "a" }, null)).toEqual({ fieldKey: "a", baseVersion: null });
+    expect(withBase({ fieldKey: "a" }, 5)).toEqual({ fieldKey: "a", baseVersion: 5 });
   });
 
   it("reads bases from the workspace response", () => {
@@ -282,18 +286,18 @@ describe("concurrency helpers", () => {
       groupedProcesses: [
         {
           requirements: [
-            { requirementCode: "PR2.1", updated_UTC: "2026-12-04 10:00:00" },
+            { requirementCode: "PR2.1", updatedAt: "2026-12-04T10:00:00.000Z", version: 2 },
             { requirementCode: "PR2.2" },
           ],
         },
       ],
-      details: [{ field_key: "scope", updated_UTC: "2026-12-04 09:00:00" }, { field_key: "notes" }],
+      details: [{ field_key: "scope", version: 6 }, { field_key: "notes" }],
       conclusion: null,
     });
-    expect(bases.assessments.get("PR2.1")).toBe("2026-12-04T10:00:00.000Z");
+    expect(bases.assessments.get("PR2.1")).toBe(2);
     expect(bases.assessments.has("PR2.2")).toBe(true);
     expect(bases.assessments.get("PR2.2")).toBeUndefined();
-    expect(bases.details.get("scope")).toBe("2026-12-04T09:00:00.000Z");
+    expect(bases.details.get("scope")).toBe(6);
     expect(bases.details.get("notes")).toBeNull();
     expect(bases.conclusion.get(SINGLE_ROW_KEY)).toBeNull();
   });

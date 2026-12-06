@@ -32,3 +32,24 @@ export const rowsToCsv = (rows: ReadonlyArray<object>): string => {
   }
   return lines.join("\n");
 };
+
+/** UTF-8 byte order mark (U+FEFF). Excel needs it to open a CSV file as UTF-8 instead of the ANSI code page. */
+export const CSV_BOM = "\uFEFF";
+
+/**
+ * Parses the opt-in `bom` query value of the CSV exports: `1` or `true` adds a BOM; `0`, `false` or absent (the
+ * default) does not. Anything else returns null, so the route can answer 400.
+ */
+export const parseCsvBomFlag = (value: string | null | undefined): boolean | null => {
+  if (value === null || value === undefined) return false;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true") return true;
+  if (normalized === "" || normalized === "0" || normalized === "false") return false;
+  return null;
+};
+
+/**
+ * Prepends the BOM when asked. It sits before the header row, outside every cell, so formula neutralization of
+ * the cells is unchanged.
+ */
+export const withCsvBom = (csv: string, bom: boolean): string => (bom ? `${CSV_BOM}${csv}` : csv);

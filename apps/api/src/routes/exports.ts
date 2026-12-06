@@ -3,6 +3,7 @@
 import { rm } from "node:fs/promises";
 import type { AppBase } from "../app-base";
 import { applySecurityHeaders } from "../app-base";
+import { parseCsvBomFlag, withCsvBom } from "../csv";
 import { checkProtectedRateLimit } from "../rate-limit";
 import { protectedBucketStore } from "../rate-limit-db";
 import type { RowDataPacket } from "../support";
@@ -128,6 +129,7 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
     .get("/audits/:auditId/exports/csv", async ({ auth, params, query, request, set }) => {
       const auditId = Number(params.auditId);
       const report = queryValue(query, "report", "all");
+      const bom = parseCsvBomFlag(queryValue(query, "bom", "0"));
 
       if (!auth) {
         set.status = 401;
@@ -155,9 +157,14 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
         set.status = 400;
         return { error: "Invalid report. Use all|certification|gaps" };
       }
+      if (bom === null) {
+        set.status = 400;
+        return { error: "Invalid bom. Use 0|1" };
+      }
 
       const [rows] = await db.query<RowDataPacket[]>(sql, [auditId]);
-      const csv = rowsToCsv(rows);
+      // bom=1 prepends a UTF-8 BOM for Excel; the default output is unchanged.
+      const csv = withCsvBom(rowsToCsv(rows), bom);
       const filename = `audit-${auditId}-${report}-${fileTs()}.csv`;
 
       return new Response(csv, {
@@ -170,6 +177,7 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
     .get("/orgs/:orgId/exports/csv", async ({ auth, params, query, request, set }) => {
       const orgId = Number(params.orgId);
       const report = queryValue(query, "report", "trends");
+      const bom = parseCsvBomFlag(queryValue(query, "bom", "0"));
 
       if (!auth) {
         set.status = 401;
@@ -184,6 +192,10 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
         set.status = 400;
         return { error: "Invalid report. Use trends" };
       }
+      if (bom === null) {
+        set.status = 400;
+        return { error: "Invalid bom. Use 0|1" };
+      }
 
       const [rows] = await db.query<RowDataPacket[]>(
         `SELECT *
@@ -193,7 +205,8 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
         [orgId],
       );
 
-      const csv = rowsToCsv(rows);
+      // bom=1 prepends a UTF-8 BOM for Excel; the default output is unchanged.
+      const csv = withCsvBom(rowsToCsv(rows), bom);
       const filename = `org-${orgId}-trends-${fileTs()}.csv`;
       return new Response(csv, {
         headers: downloadHeaders(request, {

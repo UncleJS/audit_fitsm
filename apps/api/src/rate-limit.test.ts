@@ -3,12 +3,15 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
   bucketKeyHash,
+  checkIpRequestRateLimit,
   checkLoginEmailRateLimit,
   checkLoginIpRateLimit,
   checkProtectedRateLimit,
   checkRateLimit,
   checkRequestRateLimit,
+  checkRouteRequestRateLimit,
   clientAddress,
+  clientSourceOf,
   createMemoryBucketStore,
   createMemoryTrustedSourceStore,
   DAY_MS,
@@ -22,6 +25,7 @@ import {
   recordLoginSuccess,
   resetRateLimits,
   setRateLimitMaxBuckets,
+  UNMATCHED_ROUTE,
 } from "./rate-limit";
 
 afterEach(() => {
@@ -95,6 +99,66 @@ describe("checkRequestRateLimit", () => {
     expect(checkRequestRateLimit("198.51.100.3", "GET", "/clients", routeLimits).allowed).toBe(true);
     expect(checkRequestRateLimit("198.51.100.3", "GET", "/clients", routeLimits).allowed).toBe(false);
     expect(checkRequestRateLimit("198.51.100.3", "POST", "/clients", routeLimits).allowed).toBe(true);
+  });
+
+  it("keys the IP-wide bucket on the IPv6 /64, so rotating addresses inside it does not help", () => {
+    for (let i = 1; i <= 5; i += 1) {
+      expect(checkRequestRateLimit(`2001:db8:1:2::${i}`, "GET", `/route${i}`, limits).allowed).toBe(true);
+    }
+    expect(checkRequestRateLimit("2001:db8:1:2:ffff:eeee:dddd:cccc", "GET", "/route9", limits).allowed).toBe(false);
+    // Another /64 is another client.
+    expect(checkRequestRateLimit("2001:db8:1:3::1", "GET", "/route1", limits).allowed).toBe(true);
+  });
+
+  it("keys the per-route bucket on the IPv6 /64 too", () => {
+    const routeLimits = { windowMs: 60_000, maxRequests: 2, maxRequestsPerIp: 100 };
+    expect(checkRequestRateLimit("2001:db8:5:6::1", "GET", "/clients", routeLimits).allowed).toBe(true);
+    expect(checkRequestRateLimit("2001:db8:5:6::2", "GET", "/clients", routeLimits).allowed).toBe(true);
+    expect(checkRequestRateLimit("2001:db8:5:6::3", "GET", "/clients", routeLimits).allowed).toBe(false);
+    expect(checkRequestRateLimit("[2001:db8:5:6::4]", "GET", "/clients", routeLimits).allowed).toBe(false);
+    expect(checkRequestRateLimit("2001:db8:5:7::1", "GET", "/clients", routeLimits).allowed).toBe(true);
+  });
+
+  it("keeps IPv4 clients per address, and IPv4-mapped IPv6 as the same address", () => {
+    const ipLimits = { windowMs: 60_000, maxRequests: 100, maxRequestsPerIp: 1 };
+    expect(checkRequestRateLimit("192.0.2.1", "GET", "/a", ipLimits).allowed).toBe(true);
+    expect(checkRequestRateLimit("::ffff:192.0.2.1", "GET", "/a", ipLimits).allowed).toBe(false);
+    expect(checkRequestRateLimit("192.0.2.2", "GET", "/a", ipLimits).allowed).toBe(true);
+  });
+});
+
+describe("checkIpRequestRateLimit / checkRouteRequestRateLimit", () => {
+  const limits = { windowMs: 60_000, maxRequests: 2, maxRequestsPerIp: 3 };
+
+  it("counts the IP-wide and per-route buckets separately", () => {
+    expect(checkIpRequestRateLimit("203.0.113.1", limits).allowed).toBe(true);
+    expect(checkIpRequestRateLimit("203.0.113.1", limits).allowed).toBe(true);
+    expect(checkIpRequestRateLimit("203.0.113.1", limits).allowed).toBe(true);
+    expect(checkIpRequestRateLimit("203.0.113.1", limits).allowed).toBe(false);
+    // The per-route bucket has not been touched by the IP-wide checks.
+    expect(checkRouteRequestRateLimit("203.0.113.1", "GET", "/clients", limits).allowed).toBe(true);
+  });
+
+  it("gives all unmatched paths one bucket per source and method", () => {
+    expect(checkRouteRequestRateLimit("203.0.113.2", "GET", UNMATCHED_ROUTE, limits).allowed).toBe(true);
+    expect(checkRouteRequestRateLimit("203.0.113.2", "GET", UNMATCHED_ROUTE, limits).allowed).toBe(true);
+    expect(checkRouteRequestRateLimit("203.0.113.2", "GET", UNMATCHED_ROUTE, limits).allowed).toBe(false);
+    expect(checkRouteRequestRateLimit("203.0.113.2", "POST", UNMATCHED_ROUTE, limits).allowed).toBe(true);
+  });
+
+  it("treats the method case-insensitively", () => {
+    expect(checkRouteRequestRateLimit("203.0.113.3", "get", "/x", limits).allowed).toBe(true);
+    expect(checkRouteRequestRateLimit("203.0.113.3", "GET", "/x", limits).allowed).toBe(true);
+    expect(checkRouteRequestRateLimit("203.0.113.3", "Get", "/x", limits).allowed).toBe(false);
+  });
+});
+
+describe("clientSourceOf", () => {
+  it("is the same function the login limits use", () => {
+    expect(clientSourceOf).toBe(loginSourceOf);
+    expect(clientSourceOf("2001:db8:1:2::9")).toBe("2001:db8:1:2::/64");
+    expect(clientSourceOf("192.0.2.10")).toBe("192.0.2.10");
+    expect(clientSourceOf("local")).toBe("local");
   });
 });
 

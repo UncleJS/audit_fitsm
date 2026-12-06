@@ -380,9 +380,18 @@ export const updateOrgUserRolesSchema = z.object({
   roles: z.array(z.string().min(1).max(MAX_ROLE_CODE)).min(0).max(MAX_ROLES_PER_REQUEST),
 });
 
+/** Largest value of the INT UNSIGNED row_version columns. */
+export const MAX_ROW_VERSION = 4_294_967_295;
+
 /**
- * Optimistic-concurrency base: the row's `updatedAt` as last read (ISO 8601 with Z or offset). null means "I saw
- * no row"; omitted means last write wins.
+ * Optimistic-concurrency base: the row's integer `version` as last read. null means "I saw no row"; omitted
+ * means "not sent" (then baseUpdatedUTC applies; with neither, last write wins).
+ */
+const baseVersion = z.number().int().min(1).max(MAX_ROW_VERSION).nullable().optional();
+
+/**
+ * Deprecated fallback for one release (used only when baseVersion is absent): the row's `updatedAt` as last read
+ * (ISO 8601 with Z or offset). null means "I saw no row".
  */
 const baseUpdatedUTC = z
   .string()
@@ -413,6 +422,7 @@ export const assessmentsSchema = z.object({
         scoreLabel: z.string().max(MAX_NAME_TEXT).optional(),
         commentText: longText.nullable().optional(),
         evidenceText: longText.nullable().optional(),
+        baseVersion,
         baseUpdatedUTC,
       }),
     )
@@ -431,6 +441,7 @@ export const auditDetailsSchema = z.object({
         fieldKey: codeText,
         responseText: longText.nullable().optional(),
         noteText: longText.nullable().optional(),
+        baseVersion,
         baseUpdatedUTC,
       }),
     )
@@ -440,6 +451,7 @@ export const auditDetailsSchema = z.object({
 
 export const auditConclusionSchema = z.object({
   conclusionText: longText.nullable().optional(),
+  baseVersion,
   baseUpdatedUTC,
 });
 

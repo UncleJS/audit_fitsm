@@ -26,7 +26,7 @@ import {
   updateStatusSchema,
   withTransaction,
 } from "../support";
-import { dbUtcToIso, isConcurrencyConflict, unknownValues } from "../validation";
+import { dbUtcToIso, isRowConflict, rowVersionOf, type StoredRowStamp, unknownValues } from "../validation";
 
 const invalidPayload = (label: string, error: { flatten: () => unknown }) => ({
   error: `Invalid ${label} payload`,
@@ -124,6 +124,32 @@ const unknownReferences = (lists: Record<string, string[]>): Record<string, unkn
 
 /** Null-aware equality for nullable text/number columns. */
 const sameValue = (a: unknown, b: unknown): boolean => (a ?? null) === (b ?? null);
+
+/** Concurrency stamp (row_version and updated_UTC) of a locked row, or null when no row is stored. */
+const stampOf = (row: RowDataPacket | null | undefined): StoredRowStamp =>
+  row ? { version: row.row_version, updatedUTC: row.updated_UTC } : null;
+
+/**
+ * The stored row's concurrency fields for a 409 conflict entry. currentUpdatedUTC is kept for one release next to
+ * currentVersion, for clients that still send baseUpdatedUTC.
+ */
+const currentStampOf = (row: RowDataPacket | null | undefined) => ({
+  currentVersion: rowVersionOf(row?.row_version),
+  currentUpdatedUTC: dbUtcToIso(row?.updated_UTC),
+});
+
+/** Rows per multi-row INSERT / UPDATE, so one statement stays well below max_allowed_packet. */
+const WRITE_CHUNK_ROWS = 100;
+
+const chunksOf = <T>(items: T[], size = WRITE_CHUNK_ROWS): T[][] => {
+  const chunks: T[][] = [];
+  for (let start = 0; start < items.length; start += size) chunks.push(items.slice(start, start + size));
+  return chunks;
+};
+
+/** Highest row_version per key among all rows of the audit (archived ones included), from a GROUP BY query. */
+const maxVersionsBy = (rows: RowDataPacket[], keyColumn: string): Map<number, number> =>
+  new Map(rows.map((row) => [Number(row[keyColumn]), rowVersionOf(row.max_version) ?? 0]));
 
 export const registerAuditRoutes = (app: AppBase): AppBase =>
   app
@@ -462,32 +488,179 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
       }
       const defaultScoreId = scoreIdByLabel.get("Select …") ?? null;
 
-      // The active-row lookup goes through the generated columns behind uq_audit_assessments_active, so the
-      // FOR UPDATE lock covers exactly the one active row (or its gap). Concurrent saves of the same row
-      // serialize; a lost insert race surfaces as ER_DUP_ENTRY and is retried as an update.
-      const lockActiveRow = async (conn: Queryable, requirementId: number) => {
-        const [rows] = await conn.query<RowDataPacket[]>(
-          `SELECT id, capability_score_id, comment_text, evidence_text, updated_UTC
-           FROM audit_assessments
-           WHERE active_audit_id = ? AND active_requirement_id = ?
-           LIMIT 1
-           FOR UPDATE`,
-          [auditId, requirementId],
-        );
-        return rows[0] ?? null;
-      };
-
-      const readUpdatedAt = async (conn: Queryable, assessmentId: number): Promise<string | null> => {
-        const [rows] = await conn.query<RowDataPacket[]>("SELECT updated_UTC FROM audit_assessments WHERE id = ?", [
-          assessmentId,
-        ]);
-        return dbUtcToIso(rows[0]?.updated_UTC);
-      };
-
       const requirementIdOf = (code: string): number => {
         const id = requirementIdByCode.get(code);
         if (!id) throw new Error("validated requirement vanished");
         return id;
+      };
+      const requirementIds = Array.from(new Set(payload.items.map((item) => requirementIdOf(item.requirementCode))));
+
+      // One locking read for every target row. The lookup goes through the generated columns behind
+      // uq_audit_assessments_active, so the FOR UPDATE lock covers exactly the active rows (or their gaps), and
+      // concurrent saves of the same rows serialize. Keyed by requirement ID.
+      const lockActiveRows = async (conn: Queryable): Promise<Map<number, RowDataPacket>> => {
+        const [rows] = await conn.query<RowDataPacket[]>(
+          `SELECT id, requirement_id, capability_score_id, comment_text, evidence_text, row_version, updated_UTC
+           FROM audit_assessments
+           WHERE active_audit_id = ? AND active_requirement_id IN (?)
+           FOR UPDATE`,
+          [auditId, requirementIds],
+        );
+        return new Map(rows.map((row) => [Number(row.requirement_id), row]));
+      };
+
+      type RowState = {
+        /** null: the row does not exist yet and is inserted. */
+        id: number | null;
+        scoreId: number | null;
+        commentText: string | null;
+        evidenceText: string | null;
+        changed: boolean;
+      };
+      type PlannedEvent = { requirementId: number; eventType: string; oldValue: unknown; newValue: unknown };
+
+      // Applies the items in order to an in-memory copy of the locked rows: the same per-item rules (and events)
+      // as writing them one by one, but the result is written with a bounded number of multi-row statements.
+      // An omitted field keeps the stored value; an explicit null clears it.
+      const planWrites = (current: Map<number, RowDataPacket>) => {
+        const states = new Map<number, RowState>();
+        for (const [requirementId, row] of current) {
+          states.set(requirementId, {
+            id: Number(row.id),
+            scoreId: row.capability_score_id ?? null,
+            commentText: row.comment_text ?? null,
+            evidenceText: row.evidence_text ?? null,
+            changed: false,
+          });
+        }
+        const events: PlannedEvent[] = [];
+        let count = 0;
+        for (const item of payload.items) {
+          const requirementId = requirementIdOf(item.requirementCode);
+          const requestedScoreId =
+            item.scoreLabel === undefined ? undefined : (scoreIdByLabel.get(item.scoreLabel) ?? null);
+          const existing = states.get(requirementId);
+
+          if (!existing) {
+            const created: RowState = {
+              id: null,
+              scoreId: requestedScoreId === undefined ? defaultScoreId : requestedScoreId,
+              commentText: item.commentText ?? null,
+              evidenceText: item.evidenceText ?? null,
+              changed: true,
+            };
+            states.set(requirementId, created);
+            events.push({
+              requirementId,
+              eventType: "assessment_created",
+              oldValue: null,
+              newValue: {
+                capabilityScoreId: created.scoreId,
+                commentText: created.commentText,
+                evidenceText: created.evidenceText,
+              },
+            });
+            count += 1;
+            continue;
+          }
+
+          const scoreId = requestedScoreId === undefined ? existing.scoreId : requestedScoreId;
+          const commentText = item.commentText === undefined ? existing.commentText : item.commentText;
+          const evidenceText = item.evidenceText === undefined ? existing.evidenceText : item.evidenceText;
+          const scoreChanged = Number(existing.scoreId ?? -1) !== Number(scoreId ?? -1);
+          const commentChanged = !sameValue(existing.commentText, commentText);
+          const evidenceChanged = !sameValue(existing.evidenceText, evidenceText);
+          if (!scoreChanged && !commentChanged && !evidenceChanged) continue;
+
+          if (scoreChanged) {
+            events.push({
+              requirementId,
+              eventType: "score_changed",
+              oldValue: { capabilityScoreId: existing.scoreId },
+              newValue: { capabilityScoreId: scoreId },
+            });
+          }
+          if (commentChanged) {
+            events.push({
+              requirementId,
+              eventType: "comment_changed",
+              oldValue: { commentText: existing.commentText },
+              newValue: { commentText },
+            });
+          }
+          if (evidenceChanged) {
+            events.push({
+              requirementId,
+              eventType: "evidence_changed",
+              oldValue: { evidenceText: existing.evidenceText },
+              newValue: { evidenceText },
+            });
+          }
+          existing.scoreId = scoreId;
+          existing.commentText = commentText;
+          existing.evidenceText = evidenceText;
+          existing.changed = true;
+          count += 1;
+        }
+        return { states, events, count };
+      };
+
+      // Inserts the new rows, then updates the changed ones; each row is written once with its final values and
+      // its row_version bumped in the same statement.
+      const writePlan = async (conn: Queryable, states: Map<number, RowState>): Promise<void> => {
+        const inserts = Array.from(states).filter(([, state]) => state.id === null);
+        if (inserts.length) {
+          // A new row continues after any archived row of the same requirement, so an old version never matches.
+          const [maxRows] = await conn.query<RowDataPacket[]>(
+            `SELECT requirement_id, MAX(row_version) AS max_version
+             FROM audit_assessments
+             WHERE audit_id = ? AND requirement_id IN (?)
+             GROUP BY requirement_id`,
+            [auditId, inserts.map(([requirementId]) => requirementId)],
+          );
+          const maxVersions = maxVersionsBy(maxRows, "requirement_id");
+          for (const chunk of chunksOf(inserts)) {
+            await conn.query(
+              `INSERT INTO audit_assessments
+               (audit_id, requirement_id, capability_score_id, comment_text, evidence_text, updated_by, row_version)
+               VALUES ?`,
+              [
+                chunk.map(([requirementId, state]) => [
+                  auditId,
+                  requirementId,
+                  state.scoreId,
+                  state.commentText,
+                  state.evidenceText,
+                  auth.sub,
+                  (maxVersions.get(requirementId) ?? 0) + 1,
+                ]),
+              ],
+            );
+          }
+        }
+
+        const updates = Array.from(states.values()).filter((state) => state.id !== null && state.changed);
+        for (const chunk of chunksOf(updates)) {
+          const whens = chunk.map(() => "WHEN ? THEN ?").join(" ");
+          const pairs = (value: (state: RowState) => unknown) => chunk.flatMap((state) => [state.id, value(state)]);
+          await conn.query(
+            `UPDATE audit_assessments
+             SET capability_score_id = CASE id ${whens} END,
+                 comment_text = CASE id ${whens} END,
+                 evidence_text = CASE id ${whens} END,
+                 updated_by = ?,
+                 row_version = row_version + 1,
+                 updated_UTC = UTC_TIMESTAMP(3)
+             WHERE id IN (?)`,
+            [
+              ...pairs((state) => state.scoreId),
+              ...pairs((state) => state.commentText),
+              ...pairs((state) => state.evidenceText),
+              auth.sub,
+              chunk.map((state) => state.id),
+            ],
+          );
+        }
       };
 
       const canWriteCompleted = hasOrgRole(auth, access.orgId, "lead_auditor");
@@ -496,113 +669,71 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
           canWriteCompleted,
         });
 
-        // Pass 1: lock every target row and check the optimistic-concurrency bases. Any mismatch aborts the
-        // whole request before a single row is written.
-        const conflicts: Array<Record<string, unknown>> = [];
-        for (const item of payload.items) {
-          const current = await lockActiveRow(conn, requirementIdOf(item.requirementCode));
-          if (isConcurrencyConflict(item.baseUpdatedUTC, current?.updated_UTC ?? null)) {
-            conflicts.push({
-              requirementCode: item.requirementCode,
-              currentUpdatedUTC: dbUtcToIso(current?.updated_UTC),
-            });
+        // Check every optimistic-concurrency base against the locked rows. Any mismatch aborts the whole request
+        // before a single row is written.
+        const assertNoConflicts = (rows: Awaited<ReturnType<typeof lockActiveRows>>): void => {
+          const conflicts: Array<Record<string, unknown>> = [];
+          for (const item of payload.items) {
+            const row = rows.get(requirementIdOf(item.requirementCode));
+            if (isRowConflict(item, stampOf(row))) {
+              conflicts.push({ requirementCode: item.requirementCode, ...currentStampOf(row) });
+            }
+          }
+          if (conflicts.length) throw new WriteConflict(conflicts);
+        };
+        let current = await lockActiveRows(conn);
+        assertNoConflicts(current);
+
+        // A lost insert race (ER_DUP_ENTRY: a row became active after the locking read) rolls the batch back to
+        // the savepoint, re-reads the rows and writes those items as updates instead.
+        let plan = planWrites(current);
+        for (let attempt = 0; ; attempt += 1) {
+          await conn.query("SAVEPOINT assessments_batch");
+          try {
+            await writePlan(conn, plan.states);
+            break;
+          } catch (error) {
+            if (!isDuplicateKeyError(error) || attempt >= 2) throw error;
+            await conn.query("ROLLBACK TO SAVEPOINT assessments_batch");
+            current = await lockActiveRows(conn);
+            // The row that appeared meanwhile is a concurrent write: check the bases again rather than overwrite it.
+            assertNoConflicts(current);
+            plan = planWrites(current);
           }
         }
-        if (conflicts.length) throw new WriteConflict(conflicts);
 
-        // Pass 2: write. An omitted field keeps the stored value; an explicit null clears it.
-        let count = 0;
-        const items: Array<{ requirementCode: string; updatedAt: string | null }> = [];
-        for (const item of payload.items) {
-          const requirementId = requirementIdOf(item.requirementCode);
-          const requestedScoreId =
-            item.scoreLabel === undefined ? undefined : (scoreIdByLabel.get(item.scoreLabel) ?? null);
-          let existing = await lockActiveRow(conn, requirementId);
-
-          if (!existing) {
-            const scoreId = requestedScoreId === undefined ? defaultScoreId : requestedScoreId;
-            const commentText = item.commentText ?? null;
-            const evidenceText = item.evidenceText ?? null;
-            try {
-              const [insertResult] = await conn.execute(
-                `INSERT INTO audit_assessments
-                 (audit_id, requirement_id, capability_score_id, comment_text, evidence_text, updated_by)
-               VALUES (?, ?, ?, ?, ?, ?)`,
-                [auditId, requirementId, scoreId, commentText, evidenceText, auth.sub],
-              );
-              const newId = insertIdOf(insertResult);
-              await insertAssessmentEvent(
-                conn,
-                newId,
-                "assessment_created",
-                null,
-                { capabilityScoreId: scoreId, commentText, evidenceText },
-                auth.sub,
-              );
-              count += 1;
-              items.push({ requirementCode: item.requirementCode, updatedAt: await readUpdatedAt(conn, newId) });
-              continue;
-            } catch (error) {
-              if (!isDuplicateKeyError(error)) throw error;
-              existing = await lockActiveRow(conn, requirementId);
-              if (!existing) throw error;
-            }
-          }
-
-          const existingId = Number(existing.id);
-          const previousScoreId = existing.capability_score_id ?? null;
-          const scoreId = requestedScoreId === undefined ? previousScoreId : requestedScoreId;
-          const commentText = item.commentText === undefined ? (existing.comment_text ?? null) : item.commentText;
-          const evidenceText = item.evidenceText === undefined ? (existing.evidence_text ?? null) : item.evidenceText;
-
-          const scoreChanged = Number(previousScoreId ?? -1) !== Number(scoreId ?? -1);
-          const commentChanged = !sameValue(existing.comment_text, commentText);
-          const evidenceChanged = !sameValue(existing.evidence_text, evidenceText);
-
-          if (scoreChanged || commentChanged || evidenceChanged) {
-            await conn.execute(
-              `UPDATE audit_assessments
-               SET capability_score_id = ?, comment_text = ?, evidence_text = ?, updated_by = ?, updated_UTC = UTC_TIMESTAMP(3)
-               WHERE id = ?`,
-              [scoreId, commentText, evidenceText, auth.sub, existingId],
-            );
-
-            if (scoreChanged) {
-              await insertAssessmentEvent(
-                conn,
-                existingId,
-                "score_changed",
-                { capabilityScoreId: previousScoreId },
-                { capabilityScoreId: scoreId },
-                auth.sub,
-              );
-            }
-            if (commentChanged) {
-              await insertAssessmentEvent(
-                conn,
-                existingId,
-                "comment_changed",
-                { commentText: existing.comment_text ?? null },
-                { commentText },
-                auth.sub,
-              );
-            }
-            if (evidenceChanged) {
-              await insertAssessmentEvent(
-                conn,
-                existingId,
-                "evidence_changed",
-                { evidenceText: existing.evidence_text ?? null },
-                { evidenceText },
-                auth.sub,
-              );
-            }
-            count += 1;
-          }
-
-          items.push({ requirementCode: item.requirementCode, updatedAt: await readUpdatedAt(conn, existingId) });
+        // One read for the new versions and stamps (and the IDs of inserted rows, for their events).
+        const after = await lockActiveRows(conn);
+        const assessmentIdOf = (requirementId: number): number => {
+          const id = Number(after.get(requirementId)?.id);
+          if (!id) throw new Error("written assessment vanished");
+          return id;
+        };
+        const eventRows = plan.events.map((event) => [
+          assessmentIdOf(event.requirementId),
+          event.eventType,
+          event.oldValue === null ? null : JSON.stringify(event.oldValue),
+          event.newValue === null ? null : JSON.stringify(event.newValue),
+          auth.sub,
+        ]);
+        for (const chunk of chunksOf(eventRows)) {
+          await conn.query(
+            `INSERT INTO assessment_events
+             (audit_assessment_id, event_type, old_value_json, new_value_json, actor_user_id)
+             VALUES ?`,
+            [chunk],
+          );
         }
-        return { count, items };
+
+        const items = payload.items.map((item) => {
+          const row = after.get(requirementIdOf(item.requirementCode));
+          return {
+            requirementCode: item.requirementCode,
+            updatedAt: dbUtcToIso(row?.updated_UTC),
+            version: rowVersionOf(row?.row_version),
+          };
+        });
+        return { count: plan.count, items };
       });
       if (!written.ok) return written.body;
 
@@ -717,18 +848,19 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         if (!id) throw new Error("validated detail field vanished");
         return id;
       };
+      const fieldIds = Array.from(new Set(payload.items.map((item) => fieldIdOf(item.fieldKey))));
 
-      // Locks the single active response row (or its gap) through the generated active_* unique key.
-      const lockActiveDetail = async (conn: Queryable, fieldId: number) => {
+      // One locking read for every active response row (or its gap) through the generated active_* unique key.
+      // Keyed by field ID.
+      const lockActiveDetails = async (conn: Queryable): Promise<Map<number, RowDataPacket>> => {
         const [rows] = await conn.query<RowDataPacket[]>(
-          `SELECT id, response_text, note_text, updated_UTC
+          `SELECT id, field_id, response_text, note_text, row_version, updated_UTC
            FROM audit_detail_responses
-           WHERE active_audit_id = ? AND active_field_id = ?
-           LIMIT 1
+           WHERE active_audit_id = ? AND active_field_id IN (?)
            FOR UPDATE`,
-          [auditId, fieldId],
+          [auditId, fieldIds],
         );
-        return rows[0] ?? null;
+        return new Map(rows.map((row) => [Number(row.field_id), row]));
       };
 
       const canWriteCompleted = hasOrgRole(auth, access.orgId, "lead_auditor");
@@ -737,26 +869,41 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
           canWriteCompleted,
         });
 
-        // Pass 1: lock and check every optimistic-concurrency base; any mismatch aborts before writing.
+        // Check every optimistic-concurrency base; any mismatch aborts before writing.
+        const current = await lockActiveDetails(conn);
         const conflicts: Array<Record<string, unknown>> = [];
         for (const item of payload.items) {
-          const current = await lockActiveDetail(conn, fieldIdOf(item.fieldKey));
-          if (isConcurrencyConflict(item.baseUpdatedUTC, current?.updated_UTC ?? null)) {
-            conflicts.push({ fieldKey: item.fieldKey, currentUpdatedUTC: dbUtcToIso(current?.updated_UTC) });
+          const row = current.get(fieldIdOf(item.fieldKey));
+          if (isRowConflict(item, stampOf(row))) {
+            conflicts.push({ fieldKey: item.fieldKey, ...currentStampOf(row) });
           }
         }
         if (conflicts.length) throw new WriteConflict(conflicts);
 
-        // Pass 2: write. An omitted field keeps the stored value; an explicit null clears it.
+        // A new row continues after any archived row of the same field, so an old version never matches.
+        const missingFieldIds = fieldIds.filter((fieldId) => !current.has(fieldId));
+        let maxVersions = new Map<number, number>();
+        if (missingFieldIds.length) {
+          const [maxRows] = await conn.query<RowDataPacket[]>(
+            `SELECT field_id, MAX(row_version) AS max_version
+             FROM audit_detail_responses
+             WHERE audit_id = ? AND field_id IN (?)
+             GROUP BY field_id`,
+            [auditId, missingFieldIds],
+          );
+          maxVersions = maxVersionsBy(maxRows, "field_id");
+        }
+
+        // Write. An omitted field keeps the stored value; an explicit null clears it. `stored` tracks each row as
+        // written so far, so a field listed twice is applied in order.
+        const stored = new Map<number, { responseText: string | null; noteText: string | null }>();
+        for (const [fieldId, row] of current) {
+          stored.set(fieldId, { responseText: row.response_text ?? null, noteText: row.note_text ?? null });
+        }
         let count = 0;
-        const items: Array<{ fieldKey: string; updatedAt: string | null }> = [];
         for (const item of payload.items) {
           const fieldId = fieldIdOf(item.fieldKey);
-          const existing = await lockActiveDetail(conn, fieldId);
-
-          const previousValue = existing
-            ? { responseText: existing.response_text ?? null, noteText: existing.note_text ?? null }
-            : null;
+          const previousValue = stored.get(fieldId) ?? null;
           const nextValue = {
             responseText: item.responseText === undefined ? (previousValue?.responseText ?? null) : item.responseText,
             noteText: item.noteText === undefined ? (previousValue?.noteText ?? null) : item.noteText,
@@ -766,37 +913,52 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
             !previousValue ||
             !sameValue(previousValue.responseText, nextValue.responseText) ||
             !sameValue(previousValue.noteText, nextValue.noteText);
+          if (!changed) continue;
 
-          if (changed) {
-            await conn.execute(
-              `INSERT INTO audit_detail_responses (audit_id, field_id, response_text, note_text, updated_by)
-             VALUES (?, ?, ?, ?, ?)
+          await conn.execute(
+            `INSERT INTO audit_detail_responses (audit_id, field_id, response_text, note_text, updated_by, row_version)
+             VALUES (?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                response_text = VALUES(response_text),
                note_text = VALUES(note_text),
                updated_by = VALUES(updated_by),
+               row_version = row_version + 1,
                updated_UTC = UTC_TIMESTAMP(3)`,
-              [auditId, fieldId, nextValue.responseText, nextValue.noteText, auth.sub],
+            [
+              auditId,
+              fieldId,
+              nextValue.responseText,
+              nextValue.noteText,
+              auth.sub,
+              (maxVersions.get(fieldId) ?? 0) + 1,
+            ],
+          );
+          stored.set(fieldId, nextValue);
+          count += 1;
+
+          if (JSON.stringify(previousValue) !== JSON.stringify(nextValue)) {
+            await recordAuditEvent(
+              auditId,
+              "detail_response_changed",
+              auth.sub,
+              previousValue,
+              nextValue,
+              "detail",
+              item.fieldKey,
+              conn,
             );
-            count += 1;
-
-            if (JSON.stringify(previousValue) !== JSON.stringify(nextValue)) {
-              await recordAuditEvent(
-                auditId,
-                "detail_response_changed",
-                auth.sub,
-                previousValue,
-                nextValue,
-                "detail",
-                item.fieldKey,
-                conn,
-              );
-            }
           }
-
-          const after = await lockActiveDetail(conn, fieldId);
-          items.push({ fieldKey: item.fieldKey, updatedAt: dbUtcToIso(after?.updated_UTC) });
         }
+
+        const after = await lockActiveDetails(conn);
+        const items = payload.items.map((item) => {
+          const row = after.get(fieldIdOf(item.fieldKey));
+          return {
+            fieldKey: item.fieldKey,
+            updatedAt: dbUtcToIso(row?.updated_UTC),
+            version: rowVersionOf(row?.row_version),
+          };
+        });
         return { count, items };
       });
       if (!detailsWrite.ok) return detailsWrite.body;
@@ -836,7 +998,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         });
         const lockConclusion = async () => {
           const [rows] = await conn.query<RowDataPacket[]>(
-            `SELECT id, conclusion_text, updated_UTC
+            `SELECT id, conclusion_text, row_version, updated_UTC
            FROM audit_conclusions
            WHERE active_audit_id = ?
            LIMIT 1
@@ -847,28 +1009,39 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         };
         const existing = await lockConclusion();
 
-        if (isConcurrencyConflict(payload.baseUpdatedUTC, existing?.updated_UTC ?? null)) {
-          throw new WriteConflict([{ currentUpdatedUTC: dbUtcToIso(existing?.updated_UTC) }]);
+        if (isRowConflict(payload, stampOf(existing))) {
+          throw new WriteConflict([currentStampOf(existing)]);
         }
+        const stampResult = (count: number, row: RowDataPacket | null) => ({
+          count,
+          updatedAt: dbUtcToIso(row?.updated_UTC),
+          version: rowVersionOf(row?.row_version),
+        });
 
         // conclusionText omitted = keep the stored value (nothing to write); explicit null clears it.
         const previousConclusion = existing ? (existing.conclusion_text ?? null) : null;
-        if (payload.conclusionText === undefined) {
-          return { count: 0, updatedAt: dbUtcToIso(existing?.updated_UTC) };
-        }
+        if (payload.conclusionText === undefined) return stampResult(0, existing);
         const nextConclusion = payload.conclusionText;
-        if (existing && sameValue(previousConclusion, nextConclusion)) {
-          return { count: 0, updatedAt: dbUtcToIso(existing.updated_UTC) };
-        }
+        if (existing && sameValue(previousConclusion, nextConclusion)) return stampResult(0, existing);
 
+        // A new row continues after any archived conclusion of the audit, so an old version never matches.
+        let firstVersion = 1;
+        if (!existing) {
+          const [maxRows] = await conn.query<RowDataPacket[]>(
+            "SELECT MAX(row_version) AS max_version FROM audit_conclusions WHERE audit_id = ?",
+            [auditId],
+          );
+          firstVersion = (rowVersionOf(maxRows[0]?.max_version) ?? 0) + 1;
+        }
         await conn.execute(
-          `INSERT INTO audit_conclusions (audit_id, conclusion_text, updated_by)
-         VALUES (?, ?, ?)
+          `INSERT INTO audit_conclusions (audit_id, conclusion_text, updated_by, row_version)
+         VALUES (?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
            conclusion_text = VALUES(conclusion_text),
            updated_by = VALUES(updated_by),
+           row_version = row_version + 1,
            updated_UTC = UTC_TIMESTAMP(3)`,
-          [auditId, nextConclusion, auth.sub],
+          [auditId, nextConclusion, auth.sub, firstVersion],
         );
 
         if (String(previousConclusion ?? "") !== String(nextConclusion ?? "")) {
@@ -883,12 +1056,15 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
             conn,
           );
         }
-        const after = await lockConclusion();
-        return { count: 1, updatedAt: dbUtcToIso(after?.updated_UTC) };
+        return stampResult(1, await lockConclusion());
       });
       if (!conclusionWrite.ok) return conclusionWrite.body;
 
-      return { updated: conclusionWrite.value.count, updatedAt: conclusionWrite.value.updatedAt };
+      return {
+        updated: conclusionWrite.value.count,
+        updatedAt: conclusionWrite.value.updatedAt,
+        version: conclusionWrite.value.version,
+      };
     })
     .get("/audits/:auditId/details", async ({ auth, params, set }) => {
       const auditId = Number(params.auditId);
@@ -916,6 +1092,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
          adf.guidance_text,
          adr.response_text,
          adr.note_text,
+         adr.row_version,
          adr.updated_UTC
        FROM audit_detail_fields adf
        LEFT JOIN audit_detail_responses adr
@@ -927,8 +1104,12 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         [auditId],
       );
 
-      // updatedAt (ISO 8601 UTC, ms precision) is the value to send back as baseUpdatedUTC.
-      return rows.map((row) => ({ ...row, updatedAt: dbUtcToIso(row.updated_UTC) }));
+      // version (row_version) is the value to send back as baseVersion; updatedAt (ISO 8601 UTC, ms) is informational.
+      return rows.map((row) => ({
+        ...row,
+        updatedAt: dbUtcToIso(row.updated_UTC),
+        version: rowVersionOf(row.row_version),
+      }));
     })
     .get("/audits/:auditId/conclusion", async ({ auth, params, set }) => {
       const auditId = Number(params.auditId);
@@ -949,7 +1130,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
       }
 
       const [rows] = await db.query<RowDataPacket[]>(
-        `SELECT conclusion_text, updated_UTC, updated_by
+        `SELECT conclusion_text, row_version, updated_UTC, updated_by
        FROM audit_conclusions
        WHERE audit_id = ? AND archived_UTC IS NULL
        LIMIT 1`,
@@ -957,8 +1138,8 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
       );
 
       return rows.length
-        ? { ...rows[0], updatedAt: dbUtcToIso(rows[0].updated_UTC) }
-        : { conclusion_text: null, updatedAt: null };
+        ? { ...rows[0], updatedAt: dbUtcToIso(rows[0].updated_UTC), version: rowVersionOf(rows[0].row_version) }
+        : { conclusion_text: null, updatedAt: null, version: null };
     })
     .get("/audits/:auditId/workspace", async ({ auth, params, set }) => {
       const auditId = Number(params.auditId);
@@ -1041,6 +1222,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
          cs.numeric_value AS score_numeric,
          aa.comment_text,
          aa.evidence_text,
+         aa.row_version,
          aa.updated_UTC
        FROM audit_assessments aa
        JOIN requirements r ON r.id = aa.requirement_id AND r.archived_UTC IS NULL
@@ -1097,6 +1279,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
           commentText: row.comment_text,
           evidenceText: row.evidence_text,
           updatedAt: dbUtcToIso(row.updated_UTC),
+          version: rowVersionOf(row.row_version),
         });
       }
 
@@ -1108,6 +1291,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
          adf.guidance_text,
          adr.response_text,
          adr.note_text,
+         adr.row_version,
          adr.updated_UTC
        FROM audit_detail_fields adf
        LEFT JOIN audit_detail_responses adr
@@ -1120,7 +1304,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
       );
 
       const [conclusionRows] = await db.query<RowDataPacket[]>(
-        `SELECT conclusion_text, updated_UTC
+        `SELECT conclusion_text, row_version, updated_UTC
        FROM audit_conclusions
        WHERE audit_id = ? AND archived_UTC IS NULL
        LIMIT 1`,
@@ -1172,6 +1356,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         : [];
 
       const conclusionUpdatedAt = conclusionRows.length ? dbUtcToIso(conclusionRows[0].updated_UTC) : null;
+      const conclusionVersion = conclusionRows.length ? rowVersionOf(conclusionRows[0].row_version) : null;
 
       return {
         audit: auditRows[0],
@@ -1185,12 +1370,18 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
           allowedStatusTransitions: statusTransitions,
         },
         groupedProcesses: Array.from(groups.values()),
-        // updatedAt fields (ISO 8601 UTC, ms precision) are the values to send back as baseUpdatedUTC.
-        details: details.map((row) => ({ ...row, updatedAt: dbUtcToIso(row.updated_UTC) })),
+        // version fields (row_version) are the values to send back as baseVersion. updatedAt fields (ISO 8601
+        // UTC, ms precision) are informational; baseUpdatedUTC is still accepted for one release.
+        details: details.map((row) => ({
+          ...row,
+          updatedAt: dbUtcToIso(row.updated_UTC),
+          version: rowVersionOf(row.row_version),
+        })),
         conclusion: conclusionRows.length
-          ? { ...conclusionRows[0], updatedAt: conclusionUpdatedAt }
-          : { conclusion_text: null, updatedAt: null },
+          ? { ...conclusionRows[0], updatedAt: conclusionUpdatedAt, version: conclusionVersion }
+          : { conclusion_text: null, updatedAt: null, version: null },
         conclusionUpdatedAt,
+        conclusionVersion,
         auditEvents,
         dropdowns: {
           scoreOptions,
@@ -1285,7 +1476,8 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
       const archived = await withTransaction(async (conn) => {
         const [archiveResult] = await conn.execute(
           `UPDATE audit_assessments
-         SET archived_UTC = UTC_TIMESTAMP(3), updated_UTC = UTC_TIMESTAMP(3), updated_by = ?
+         SET archived_UTC = UTC_TIMESTAMP(3), updated_UTC = UTC_TIMESTAMP(3), updated_by = ?,
+             row_version = row_version + 1
          WHERE id = ? AND archived_UTC IS NULL`,
           [auth.sub, assessmentId],
         );
@@ -1352,11 +1544,21 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
       let restored: boolean;
       try {
         restored = await withTransaction(async (conn) => {
+          // The restored row continues after every row of its requirement (a newer one may have been created and
+          // archived meanwhile), so a version a client saw on another row never matches it.
+          const [maxRows] = await conn.query<RowDataPacket[]>(
+            `SELECT MAX(other.row_version) AS max_version
+           FROM audit_assessments target
+           JOIN audit_assessments other
+             ON other.audit_id = target.audit_id AND other.requirement_id = target.requirement_id
+           WHERE target.id = ?`,
+            [assessmentId],
+          );
           const [restoreResult] = await conn.execute(
             `UPDATE audit_assessments
-           SET archived_UTC = NULL, updated_UTC = UTC_TIMESTAMP(3), updated_by = ?
+           SET archived_UTC = NULL, updated_UTC = UTC_TIMESTAMP(3), updated_by = ?, row_version = ?
            WHERE id = ? AND archived_UTC IS NOT NULL`,
-            [auth.sub, assessmentId],
+            [auth.sub, (rowVersionOf(maxRows[0]?.max_version) ?? 0) + 1, assessmentId],
           );
           if (affectedRowsOf(restoreResult) === 0) return false;
 
