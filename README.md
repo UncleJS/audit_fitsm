@@ -339,6 +339,9 @@ Related settings (reference in `.env.example`, parsed in `apps/api/src/config.ts
 | `PDF_EXPORT_LIMIT` | `5` | PDF exports per user per window. |
 | `PDF_EXPORT_WINDOW_SEC` | `300` | Length of that window in seconds. |
 | `PDF_EXPORT_KEEP` | `10` | Stored PDFs kept per audit (minimum `1`); older ones are deleted. |
+| `LOGIN_TRUSTED_SOURCE_RETENTION_DAYS` | `90` | Days a source (IPv4 address or IPv6 /64) stays trusted after a successful login; trusted sources are not blocked by the global per-email backstop. |
+| `RATE_LIMIT_PURGE_INTERVAL_SEC` | `300` | How often expired login/PDF rate-limit rows are purged from MariaDB (`rate_limit_buckets`). Login and PDF buckets persist across API restarts; rotating `JWT_SECRET` resets them. |
+| `WEB_ALLOWED_HOSTS` | `127.0.0.1,localhost` | Web server only, read at runtime (restart after changes). Comma-separated hostnames (no ports) allowed to derive the CSP API origin from the `Host` header when `NEXT_PUBLIC_API_URL` is unset; other hosts get `connect-src 'self'` only. |
 
 See [docs/security-model.md](docs/security-model.md).
 
@@ -361,7 +364,7 @@ scripts/health-readiness.sh basic
 scripts/health-readiness.sh extended
 scripts/health-readiness.sh strict   # includes the integration suite
 scripts/integration-test.sh
-scripts/adversarial-test.sh   # ADVERSARIAL_SKIP_LOGIN_FLOOD=1 to skip the login flood
+scripts/adversarial-test.sh   # ADVERSARIAL_SKIP_LOGIN_FLOOD=1 to skip the login flood (buckets survive API restarts)
 ```
 
 CI (`.github/workflows/ci.yml`) runs lint, typecheck, unit tests, secret scan, the UI date-input check and ShellCheck, then the Podman integration job through `scripts/ci-strict.sh`. See [docs/integration-testing.md](docs/integration-testing.md) and [docs/ci-runbook.md](docs/ci-runbook.md).

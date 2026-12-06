@@ -43,6 +43,8 @@ export const config = {
     /** Requests per client IP across all routes per window. */
     maxRequestsPerIp: envNumber("RATE_LIMIT_IP_MAX", 1200),
     maxBuckets: envNumber("RATE_LIMIT_MAX_BUCKETS", 10000),
+    /** How often expired protected buckets (MariaDB) and stale trusted login sources are purged. */
+    purgeIntervalSec: Math.max(1, envNumber("RATE_LIMIT_PURGE_INTERVAL_SEC", 300)),
   },
   loginRateLimit: {
     windowMs: envNumber("LOGIN_RATE_LIMIT_WINDOW_MS", 15 * 60 * 1000),
@@ -52,6 +54,12 @@ export const config = {
     maxRequestsPerEmailGlobal: envNumber("LOGIN_RATE_LIMIT_EMAIL_GLOBAL_MAX", 100),
     /** Attempts per client IP per window (covers spraying many emails from one address). */
     maxRequestsPerIp: envNumber("LOGIN_RATE_LIMIT_IP_MAX", 30),
+    /**
+     * Days a successful login keeps its client source (IPv4 address or IPv6 /64) trusted for that account.
+     * Trusted sources are exempt from the global per-email backstop (not from the per-IP or per-(email, IP)
+     * limits), so IP-rotating attackers cannot lock the owner out. Older entries are ignored and pruned.
+     */
+    trustedSourceRetentionDays: envNumber("LOGIN_TRUSTED_SOURCE_RETENTION_DAYS", 90),
   },
   cors: {
     allowedOrigins: String(process.env.CORS_ALLOWED_ORIGINS ?? "http://127.0.0.1:1260,http://localhost:1260")

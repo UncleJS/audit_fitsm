@@ -103,6 +103,9 @@ Each request checks the JWT's token version against `users.token_version`, then 
   - per email address and client IP: `LOGIN_RATE_LIMIT_MAX` failed attempts (default `10`);
   - per email address across all IPs: `LOGIN_RATE_LIMIT_EMAIL_GLOBAL_MAX` failed attempts (default `100`), as a brute-force backstop.
   - Emails are trimmed and lowercased for these keys. A successful login clears the email-and-IP bucket and does not count against the global email cap, so failing against someone else's email from one address cannot lock that user out from other addresses.
+  - A successful login stores the client source (IPv4 address, or IPv6 /64) as trusted for that user for `LOGIN_TRUSTED_SOURCE_RETENTION_DAYS` (default `90`). The source is HMAC-hashed first. Trusted sources are not blocked by the global per-email backstop, so an attacker rotating IPs cannot lock the owner out; they still face the per-IP and per-(email, IP) limits. Untrusted sources stay blocked.
+  - The login buckets count IPv6 clients per /64 prefix (IPv4 per address), the same unit trust is granted on, so rotating addresses inside a /64 does not give fresh login buckets.
+- Storage: the login buckets and the per-user PDF export buckets are kept in MariaDB (`rate_limit_buckets`, `login_trusted_sources`; migration `0018`). Keys are stored only as HMAC-SHA256 hashes keyed with `JWT_SECRET`. They persist across API restarts and are shared between instances. A database error fails closed (the request is not allowed through). Expired rows are purged every `RATE_LIMIT_PURGE_INTERVAL_SEC` (default `300`). Rotating `JWT_SECRET` resets all buckets and trusted sources. The global per-request limiter above stays in memory, per instance.
 - Exceeding a limit returns `429`.
 - `X-Forwarded-For` is used only when `TRUST_PROXY=1`, and then only its rightmost hop (the one the trusted proxy added).
 
@@ -132,7 +135,7 @@ Request bodies are validated with zod. Invalid payloads return `400`, duplicate 
 - `script-src 'self' 'nonce-<random>' 'sha256-<theme script>' 'strict-dynamic'`: a fresh 16-byte nonce per request, passed to Next.js through the `x-nonce` request header. The inline theme script that applies the saved theme before first paint is allowed by its SHA-256 hash, computed from the same constant the layout renders.
 - `'unsafe-eval'` is added to `script-src` only when `NODE_ENV=development`, together with a `ws:`/`wss:` `connect-src` entry for hot reload.
 - `style-src 'self' 'unsafe-inline'` is a known trade-off: React and Radix set inline `style` attributes, and styles cannot run script.
-- `connect-src 'self'` plus the API origin: `NEXT_PUBLIC_API_URL` when set, otherwise the page's own hostname on port `1261`. The hostname must be a plain DNS name or IP literal, so request headers cannot inject CSP syntax.
+- `connect-src 'self'` plus the API origin: `NEXT_PUBLIC_API_URL` when set, otherwise `<scheme>://<Host>:1261`, but only when the `Host` header names a host in `WEB_ALLOWED_HOSTS`; any other host gets `connect-src 'self'` only. `NEXT_PUBLIC_API_URL` always wins. `WEB_ALLOWED_HOSTS` is server-only: comma-separated hostnames, case-insensitive, no ports, IPv6 with or without brackets (default `127.0.0.1,localhost`). It is read at runtime, so restart the web server after changing it. `X-Forwarded-Proto` only picks `http` or `https` for an allowed host. A production server without `NEXT_PUBLIC_API_URL` logs a one-time warning. The hostname must be a plain DNS name or IP literal, so request headers cannot inject CSP syntax.
 - `default-src 'self'`, `img-src 'self' data: blob:`, `font-src 'self' data:`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'`, `form-action 'self'`.
 
 Static assets and prefetch requests are skipped by the middleware matcher.
@@ -188,9 +191,9 @@ The API refuses to start without `JWT_SECRET` and `DB_PASSWORD`, and rejects the
 
 ## Known trade-offs
 
-- The per-email login lockout can be used to lock out a known user: an attacker who knows an email can exhaust its failed-attempt bucket (`LOGIN_RATE_LIMIT_MAX` per email and IP, `LOGIN_RATE_LIMIT_EMAIL_GLOBAL_MAX` across IPs) and block sign-in until the window ends. The limits trade this against brute-force protection.
-- Rate-limit buckets are held in memory: they reset on restart and are not shared across API instances.
-- Behind a reverse proxy, set `NEXT_PUBLIC_API_URL`. Otherwise the CSP `connect-src` is derived from the `Host` header (and `x-forwarded-proto`), which may not match the public API origin.
+- The per-email login lockout is limited to untrusted sources: an attacker can still exhaust the failed-attempt buckets for an email from sources that user has never signed in from, which blocks only those sources. A user who has signed in within `LOGIN_TRUSTED_SOURCE_RETENTION_DAYS` from the same source (IPv4 address or IPv6 /64) is not blocked by the global per-email backstop.
+- The general per-request rate limiter is held in memory, per API instance; it resets on restart. Login and PDF export buckets are in MariaDB (see [Rate limits](#rate-limits)).
+- Behind a reverse proxy, set `NEXT_PUBLIC_API_URL`. Otherwise the CSP `connect-src` is derived from the `Host` header only for hosts in `WEB_ALLOWED_HOSTS`, and other hosts get `'self'` only, so the browser cannot reach the API.
 - `style-src` allows `'unsafe-inline'` (see [Web Content-Security-Policy](#web-content-security-policy)).
 
 [↑ Back to TOC](#table-of-contents)

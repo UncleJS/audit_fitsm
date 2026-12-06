@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 UncleJS
 import type { AppBase } from "../app-base";
-import { checkLoginEmailRateLimit, checkLoginIpRateLimit, recordLoginSuccess } from "../rate-limit";
+import { checkLoginEmailRateLimit, checkLoginIpRateLimit, loginSourceHash, recordLoginSuccess } from "../rate-limit";
+import { protectedBucketStore, trustedLoginSources } from "../rate-limit-db";
 import { epochSecToIso, nextTokenExpiry, sessionHardExpirySec } from "../session-lifetime";
 import type { AuthPayload, RowDataPacket } from "../support";
 import {
@@ -68,8 +69,9 @@ export const registerAuthRoutes = (app: AppBase): AppBase =>
       // Per IP (password spraying across many accounts) counts every attempt. The email buckets are keyed per
       // (email, IP) plus a much higher per-email cap across all IPs, so failing against someone else's email
       // from one address cannot lock them out everywhere. All must pass; a successful login refunds the email
-      // buckets so only failures stay counted.
-      const ipLimit = checkLoginIpRateLimit(ip, config.loginRateLimit);
+      // buckets so only failures stay counted. The buckets live in MariaDB (shared by every instance, kept
+      // across restarts); a database error throws and the request fails with 500, never a silent allow.
+      const ipLimit = await checkLoginIpRateLimit(protectedBucketStore, ip, config.loginRateLimit);
       if (!ipLimit.allowed) {
         return rateLimited(set, ipLimit.retryAfterSec);
       }
@@ -79,11 +81,10 @@ export const registerAuthRoutes = (app: AppBase): AppBase =>
       }
       const payload = parsed.data;
 
-      const emailLimit = checkLoginEmailRateLimit(payload.email, ip, config.loginRateLimit);
-      if (!emailLimit.allowed) {
-        return rateLimited(set, emailLimit.retryAfterSec);
-      }
-
+      // The user row is resolved before the email-limit decision because the global per-email backstop does
+      // not block a source this account has signed in from before (lockout-DoS protection). Unknown emails run
+      // the same trusted-source query (against user id 0, which never exists), so known and unknown emails get
+      // the same status and similar timing, both when limited and when not.
       const tokenVersionColumnExists = await hasTokenVersionColumn();
       const [users] = await db.query<RowDataPacket[]>(
         tokenVersionColumnExists
@@ -99,6 +100,24 @@ export const registerAuthRoutes = (app: AppBase): AppBase =>
       );
 
       const user = users[0];
+      const sourceHash = loginSourceHash(ip, config.jwtSecret);
+      const trustedSource = await trustedLoginSources.isTrusted(
+        user ? Number(user.id) : 0,
+        sourceHash,
+        config.loginRateLimit.trustedSourceRetentionDays,
+      );
+
+      const emailLimit = await checkLoginEmailRateLimit(
+        protectedBucketStore,
+        payload.email,
+        ip,
+        config.loginRateLimit,
+        { trustedSource },
+      );
+      if (!emailLimit.allowed) {
+        return rateLimited(set, emailLimit.retryAfterSec);
+      }
+
       const usable = Boolean(user && user.auth_provider === "local" && Number(user.is_active) === 1);
       const hash = usable && user ? String(user.password_hash) : await dummyPasswordHash;
       const valid = await Bun.password.verify(payload.password, hash).catch(() => false);
@@ -108,7 +127,10 @@ export const registerAuthRoutes = (app: AppBase): AppBase =>
         return { error: "Invalid credentials" };
       }
 
-      recordLoginSuccess(payload.email, ip);
+      // Refunds the global email bucket only if this attempt was counted there (a trusted source can pass while
+      // that bucket is full, and is then not counted).
+      await recordLoginSuccess(protectedBucketStore, payload.email, ip, emailLimit);
+      await trustedLoginSources.markTrusted(Number(user.id), sourceHash);
 
       const [roleRows] = await db.query<RowDataPacket[]>(
         `SELECT our.org_id, r.code AS role_code

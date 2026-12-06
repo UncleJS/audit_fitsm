@@ -55,7 +55,7 @@ Route inventory for API v0.1. Base URL: `http://127.0.0.1:1261`. The machine-rea
 Behavior notes:
 
 - frontend routes redirect to `/login` when `/me` returns `401`
-- login is rate limited per IP (30) and per email (10) per 15 minutes
+- login is rate limited per 15 minutes: per IP (30, IPv6 counted per /64), per email from one IP (10 failed), and per email across all IPs (100 failed); a source that signed in successfully before stays trusted for `LOGIN_TRUSTED_SOURCE_RETENTION_DAYS` and is not blocked by the per-email cap across IPs
 - sessions have an absolute lifetime of `SESSION_MAX_AGE_SEC` (default 12 hours) from login; a refreshed token never expires later than that, and a refresh at or past it returns `401` and clears the cookie
 - tokens issued before this limit existed (no `authTime` claim) work until their own expiry but cannot be refreshed
 

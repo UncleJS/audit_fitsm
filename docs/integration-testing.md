@@ -120,7 +120,9 @@ ADVERSARIAL_SKIP_LOGIN_FLOOD=1 TEST_ADMIN_PASSWORD='<password>' scripts/adversar
 
 It reads `TEST_ADMIN_EMAIL`, `TEST_ADMIN_PASSWORD` and `API_BASE_URL` (`TEST_API_URL` is an alias); the script forwards them into the container.
 
-Caveat: category F trips the rate limiters on purpose. The login-flood test fills the per-IP login bucket (`LOGIN_RATE_LIMIT_IP_MAX`, 15-minute window), so logins from the same IP get `429` for up to 15 minutes afterwards, and the request-flood cases cause `429`s for a few minutes. Set `ADVERSARIAL_SKIP_LOGIN_FLOOD=1` to skip the login flood, and avoid running the suite right before other tests or in a shared environment.
+Caveat: category F trips the rate limiters on purpose. The login-flood test fills the per-IP login bucket (`LOGIN_RATE_LIMIT_IP_MAX`, 15-minute window), so logins from the same IP get `429` for up to 15 minutes afterwards, and the request-flood cases cause `429`s for a few minutes. The login and PDF buckets are stored in MariaDB, so an API restart no longer clears them. To re-run the login flood within 15 minutes, wait out the window, set `ADVERSARIAL_SKIP_LOGIN_FLOOD=1` to skip the flood, or (in development only) empty the `rate_limit_buckets` table. Avoid running the suite right before other tests or in a shared environment.
+
+The same applies to the integration suite: it logs in several times, so after a login flood from the same IP it fails at its first login with `429` until the window passes, even after an API restart.
 
 [↑ Back to TOC](#table-of-contents)
 
