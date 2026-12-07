@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+-- Copyright (C) 2026 UncleJS
 CREATE TABLE IF NOT EXISTS assessment_events (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   audit_assessment_id BIGINT UNSIGNED NOT NULL,

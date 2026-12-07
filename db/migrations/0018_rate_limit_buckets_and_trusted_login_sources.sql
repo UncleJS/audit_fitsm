@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+-- Copyright (C) 2026 UncleJS
 -- Security-critical rate-limit buckets (login attempts, PDF exports) move from process memory to MariaDB,
 -- so they survive restarts and are shared by every API instance. Keys are stored only as an HMAC-SHA256
 -- hex digest of the logical key (never a raw email or IP). Window logic runs on UTC_TIMESTAMP(3), so

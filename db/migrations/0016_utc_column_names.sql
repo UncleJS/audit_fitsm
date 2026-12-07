@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+-- Copyright (C) 2026 UncleJS
 -- Rename every date/time column to the *_UTC suffix (values are stored in UTC).
 -- RENAME COLUMN IF EXISTS keeps this migration safe to re-run. Each stored generated column that
 -- reads archived_at is restated in the same ALTER: MariaDB 12.3 can otherwise fail with

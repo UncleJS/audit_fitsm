@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+-- Copyright (C) 2026 UncleJS
 ALTER TABLE users
   ADD COLUMN IF NOT EXISTS token_version INT UNSIGNED NOT NULL DEFAULT 1 AFTER last_login_at;
 

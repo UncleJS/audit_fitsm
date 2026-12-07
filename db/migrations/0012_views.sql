@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+-- Copyright (C) 2026 UncleJS
 CREATE OR REPLACE VIEW v_all_results AS
 SELECT
   a.id AS audit_id,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { describe, expect, it } from "bun:test";
 import { contentDispositionAttachment, resolveExportPath, safeFileSegment } from "./paths";
 
