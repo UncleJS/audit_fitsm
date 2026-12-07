@@ -3,7 +3,7 @@
 
 "use client";
 
-import { KeyRound, RotateCw } from "lucide-react";
+import { KeyRound, RotateCw, UserRound } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import PageSection from "../../components/layout/page-section";
 import PageShell from "../../components/layout/page-shell";
@@ -16,6 +16,7 @@ import {
   type MeResponse,
   NETWORK_ERROR_MESSAGE,
   redirectToLogin,
+  updateOwnProfile,
 } from "../../lib/api";
 import { formatLocalTimestamp } from "../../lib/date-format";
 import { changePasswordError, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "../../lib/password-policy";
@@ -34,6 +35,9 @@ export default function AccountPage() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [displayName, setDisplayName] = useState("");
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileNotice, setProfileNotice] = useState<Notice | null>(null);
 
   const load = async () => {
     setBootError("");
@@ -45,6 +49,7 @@ export default function AccountPage() {
         return;
       }
       setMe(session);
+      setDisplayName(decodeHtmlEntities(session.name));
       // Client names are a nicety; the roles still show (by client ID) when the list cannot be loaded.
       const res = await apiFetch("/clients").catch(() => null);
       if (res?.ok) {
@@ -61,6 +66,35 @@ export default function AccountPage() {
   useEffect(() => {
     void load();
   }, []);
+
+  const saveProfile = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setProfileNotice(null);
+    const trimmed = displayName.trim();
+    if ([...trimmed].length < 2 || [...trimmed].length > 191) {
+      setProfileNotice({ text: "The display name must be 2 to 191 characters.", variant: "error" });
+      return;
+    }
+    setSavingProfile(true);
+    try {
+      const result = await updateOwnProfile(trimmed);
+      if (!result.ok) {
+        setProfileNotice({ text: result.message, variant: "error" });
+        return;
+      }
+      setProfileNotice({ text: "Display name saved.", variant: "success" });
+      setDisplayName(decodeHtmlEntities(result.displayName));
+      setMe((current) => (current ? { ...current, name: result.displayName } : current));
+      // /me reads the name from the database, so a reload shows the stored value everywhere this page uses it.
+      const session = await ensureSession().catch(() => null);
+      if (session) {
+        setMe(session);
+        setDisplayName(decodeHtmlEntities(session.name));
+      }
+    } finally {
+      setSavingProfile(false);
+    }
+  };
 
   const changePassword = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -133,10 +167,12 @@ export default function AccountPage() {
   }
 
   const roleEntries = Object.entries(me.orgRoles).filter(([, roles]) => roles.length > 0);
-  const noticeTone =
-    notice?.variant === "success"
+  const toneOf = (value: Notice | null) =>
+    value?.variant === "success"
       ? "border-success/25 bg-success/10 text-success-fg"
       : "border-danger/25 bg-danger/10 text-danger-fg";
+  const noticeTone = toneOf(notice);
+  const profileNoticeTone = toneOf(profileNotice);
 
   return (
     <PageShell>
@@ -165,6 +201,47 @@ export default function AccountPage() {
           <dt className="font-medium text-fg-secondary">Session ends at the latest</dt>
           <dd className="text-fg">{formatLocalTimestamp(me.sessionMaxExpiresAt)}</dd>
         </dl>
+      </PageSection>
+
+      <PageSection
+        title="Profile"
+        description="The name other people see in audits and user lists."
+        action={
+          <span className="flex size-10 items-center justify-center rounded-2xl border border-primary/30 bg-primary/10 text-accent">
+            <UserRound className="size-5" />
+          </span>
+        }
+      >
+        <form onSubmit={saveProfile} className="grid max-w-md gap-4" noValidate>
+          <div className="grid gap-2">
+            <label htmlFor="display-name" className="text-sm font-medium text-fg-secondary">
+              Display name
+            </label>
+            <input
+              id="display-name"
+              type="text"
+              autoComplete="name"
+              value={displayName}
+              onChange={(event) => setDisplayName(event.target.value)}
+              required
+            />
+          </div>
+          <div>
+            <Button type="submit" disabled={savingProfile}>
+              {savingProfile ? "Saving…" : "Save"}
+            </Button>
+          </div>
+        </form>
+        <div role="status" aria-live="polite">
+          {profileNotice ? (
+            <div
+              role={profileNotice.variant === "error" ? "alert" : undefined}
+              className={`max-w-md rounded-2xl border px-4 py-3 text-sm ${profileNoticeTone}`}
+            >
+              {profileNotice.text}
+            </div>
+          ) : null}
+        </div>
       </PageSection>
 
       <PageSection

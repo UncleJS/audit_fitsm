@@ -120,3 +120,21 @@ export const hasAdminRole = (me: MeResponse | null): boolean => {
     .flat()
     .some((role) => role === "org_admin" || role === "system_admin");
 };
+
+/** Result of saving the display name: the stored (trimmed) name, or a user-facing message. */
+export type ProfileSaveResult = { ok: true; displayName: string } | { ok: false; message: string };
+
+/** Saves your own display name (PUT /me/profile). A 401 is already handled by apiFetch (redirect to sign-in). */
+export async function updateOwnProfile(displayName: string): Promise<ProfileSaveResult> {
+  let response: Response;
+  try {
+    response = await apiFetch("/me/profile", { method: "PUT", body: JSON.stringify({ displayName }) });
+  } catch {
+    return { ok: false, message: `Saving your name failed. ${NETWORK_ERROR_MESSAGE}` };
+  }
+  if (!response.ok) {
+    return { ok: false, message: await apiErrorMessage(response, "Saving your name failed.") };
+  }
+  const body = (await response.json().catch(() => ({}))) as { displayName?: unknown };
+  return { ok: true, displayName: typeof body.displayName === "string" ? body.displayName : displayName };
+}

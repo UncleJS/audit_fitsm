@@ -1188,6 +1188,7 @@ const main = async (): Promise<void> => {
     { method: "PUT", path: `/orgs/${orgA}/users/${userIds.A.viewer}/roles`, body: {} },
     { method: "PUT", path: `/orgs/${orgA}/users/${userIds.A.viewer}/password`, body: {} },
     { method: "PUT", path: "/me/password", body: {} },
+    { method: "PUT", path: "/me/profile", body: {} },
     { method: "GET", path: `/orgs/${orgA}/audits` },
     { method: "GET", path: `/orgs/${orgA}/audits?archived=1` },
     { method: "POST", path: `/orgs/${orgA}/audits`, body: {} },
@@ -1367,6 +1368,60 @@ const main = async (): Promise<void> => {
     if (JSON.stringify(after.json?.orgRoles) !== JSON.stringify(before.json?.orgRoles))
       fail("system admin roles changed");
   });
+
+  // ---------------------------------------------------------------- own display name
+  await check(
+    "A",
+    "PUT /me/profile: CSRF 403, anonymous 401, bad names 400, success shows in /me, then restored",
+    async () => {
+      const session = sessions.viewer;
+      const before = await api("GET", "/me", { session });
+      expectOk(before, "me before");
+      const original = String(before.json?.name);
+      const put = (body: unknown, opts: { csrf?: boolean; session?: string | null } = {}) =>
+        api("PUT", "/me/profile", {
+          body,
+          csrf: opts.csrf,
+          session: opts.session === null ? undefined : (opts.session ?? session),
+        });
+      expectStatus(await put({ displayName: "Adv Profile" }, { csrf: false }), 403, "no CSRF");
+      expectStatus(await put({ displayName: "Adv Profile" }, { session: null }), 401, "no session");
+      for (const [label, body] of [
+        ["too short", { displayName: "a" }],
+        ["too long", { displayName: "x".repeat(192) }],
+        ["whitespace only", { displayName: "   " }],
+        ["one astral character", { displayName: "\u{1F512}" }],
+        ["number", { displayName: 12345 }],
+        ["null", { displayName: null }],
+        ["missing", {}],
+      ] as const) {
+        expectStatus(await put(body), 400, label);
+      }
+      expectOk(await api("GET", "/me", { session }), "me after rejected names");
+      if ((await api("GET", "/me", { session })).json?.name !== original) fail("a rejected name changed /me");
+
+      try {
+        const changed = await put({ displayName: "  Adv Renamed \u{1F512}  ", role: "system_admin", extra: 1 });
+        expectOk(changed, "rename");
+        if (changed.json?.displayName !== "Adv Renamed \u{1F512}") fail(`rename body: ${describe(changed)}`);
+        const after = await api("GET", "/me", { session });
+        if (after.json?.name !== "Adv Renamed \u{1F512}") fail(`/me name after rename: ${describe(after)}`);
+        if (JSON.stringify(after.json?.orgRoles) !== JSON.stringify(before.json?.orgRoles))
+          fail("extra keys changed roles");
+        expectOk(await put({ displayName: "Adv Renamed \u{1F512}" }), "unchanged name");
+
+        const astral100 = "\u{1F512}".repeat(100);
+        const long = await put({ displayName: astral100 });
+        expectOk(long, "100 astral characters (200 UTF-16 units)");
+        if ((await api("GET", "/me", { session })).json?.name !== astral100) fail("100 astral characters not stored");
+        expectStatus(await put({ displayName: "\u{1F512}".repeat(192) }), 400, "192 astral characters");
+      } finally {
+        const restored = await put({ displayName: original });
+        if (restored.status !== 200) fail(`could not restore the original name: ${describe(restored)}`);
+        if ((await api("GET", "/me", { session })).json?.name !== original) fail("original name not restored");
+      }
+    },
+  );
 
   // ---------------------------------------------------------------- password change and admin reset
   // Login budget: the per-IP login bucket (30 per 15 min, every attempt counts) is shared with the readiness check

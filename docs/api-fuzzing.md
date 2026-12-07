@@ -139,7 +139,7 @@ All three were fixed with adversarial tests:
 ## Known limits
 
 - Org-scoped reads by a system admin for a missing org return an empty 200 rather than 404.
-- zod counts UTF-16 code units, while the spec patterns and length limits count code points. For strings with characters outside the Basic Multilingual Plane (such as emoji), the spec is therefore looser than the API, never stricter: a value the spec allows can still get a 400. The fuzz session is also sized to the run: `JWT_TTL_SEC` and `SESSION_MAX_AGE_SEC` are set to `--max-time` plus 30 minutes, because the fuzzer logs in once and never refreshes.
+- Name fields (client, audit and display names) are counted in code points by zod, exactly like the spec patterns. Other string limits (for example `maxLength` on free text) still count UTF-16 code units in zod, so for characters outside the Basic Multilingual Plane (such as emoji) the spec is looser than the API there, never stricter: a value the spec allows can still get a 400. The fuzz session is also sized to the run: `JWT_TTL_SEC` and `SESSION_MAX_AGE_SEC` are set to `--max-time` plus 30 minutes, because the fuzzer logs in once and never refreshes.
 
 [↑ Back to TOC](#table-of-contents)
 

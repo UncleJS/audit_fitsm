@@ -54,6 +54,7 @@ Route inventory for API v0.1. Base URL: `http://127.0.0.1:1261`. The machine-rea
 - `POST /auth/refresh` - re-issues the cookie; returns `{ ok: true, expiresInSec }`
 - `POST /auth/logout` - clears the cookie, revokes all sessions of the user and sends `Clear-Site-Data: "cookies", "storage", "cache"`
 - `GET /me` - current user and roles, plus `sessionExpiresAt`, `sessionMaxExpiresAt` and `passwordChangedAt` (UTC, or `null` if the password was never changed)
+- `PUT /me/profile` - body `{ displayName }`; changes your own display name and returns `{ displayName }`
 - `PUT /me/password` - body `{ currentPassword, newPassword }`; changes your own password and returns `{ ok: true, sessionKept, expiresInSec }` with a new session cookie
 
 Behavior notes:
@@ -62,6 +63,7 @@ Behavior notes:
 - login is rate limited per 15 minutes: per IP (30, IPv6 counted per /64), per email from one IP (10 failed), and per email across all IPs (100 failed); a source that signed in successfully before stays trusted for `LOGIN_TRUSTED_SOURCE_RETENTION_DAYS` and is not blocked by the per-email cap across IPs
 - sessions have an absolute lifetime of `SESSION_MAX_AGE_SEC` (default 12 hours) from login; a refreshed token never expires later than that, and a refresh at or past it returns `401` and clears the cookie
 - tokens issued before this limit existed (no `authTime` claim) work until their own expiry but cannot be refreshed
+- `PUT /me/profile` checks, in order: session (`401`), payload (`400`: `displayName` trimmed, 2-191 characters counted as Unicode code points, so one astral character is too short; unknown keys are ignored). A name equal to the current one answers `200` without writing. The session is not reissued: the session check reads `display_name` from the database on every request, so the next `GET /me` shows the new name. The CSRF header is required (`403`)
 - `PUT /me/password` checks, in order: session (`401`), payload (`400`: `currentPassword` 1-1024 characters, `newPassword` 8-1024 characters, counted as Unicode code points like OpenAPI `maxLength`), `newPassword` different from `currentPassword` (`400`), the failed-login buckets of the account's email (`429` with `retry-after`), then the current password (`400 {"error":"Current password is incorrect"}`). It answers `503` if the database lacks the `token_version` migration. A wrong current password answers `400`, not `401`, because the session itself is still valid
 - a wrong current password counts as a failed login for the account's email (per email and source, and across all sources); a correct one clears the email-and-source bucket, as a successful login does
 - a successful change stores an argon2id hash and increments `token_version`, which ends every other session of the account. The calling session gets a new cookie with the new token version and the original login time, so it stays signed in without a longer lifetime (`sessionKept: true`). A token without `authTime` gets its cookie cleared instead (`sessionKept: false`). If the account changed meanwhile (logout elsewhere, role change, admin reset), the change is not applied and the API returns `409`

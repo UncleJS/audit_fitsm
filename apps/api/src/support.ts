@@ -399,16 +399,16 @@ export const loginSchema = z.object({
 });
 
 /**
- * A trimmed name of at least two characters, counted as code points (like the OpenAPI pattern), so a single
- * character outside the Basic Multilingual Plane (two UTF-16 units) is not a valid name. The maximum stays in
- * UTF-16 units, which is never looser than the column's limit.
+ * A trimmed name of 2 to `max` characters, both counted as code points (like the OpenAPI pattern), so a single
+ * character outside the Basic Multilingual Plane (two UTF-16 units) counts as one. VARCHAR on utf8mb4 counts
+ * characters too, so any accepted name fits the column.
  */
 const trimmedName = (max: number) =>
   z
     .string()
     .trim()
-    .max(max)
-    .refine((value) => [...value].length >= 2, { message: "must be at least 2 characters" });
+    .refine((value) => [...value].length >= 2, { message: "must be at least 2 characters" })
+    .refine((value) => [...value].length <= max, { message: `must be at most ${max} characters` });
 
 export const createClientSchema = z.object({
   name: trimmedName(191),
@@ -462,6 +462,11 @@ export const createOrgUserSchema = z.object({
   password: passwordText(),
   displayName: trimmedName(191),
   roles: z.array(z.string().min(1).max(MAX_ROLE_CODE)).min(1).max(MAX_ROLES_PER_REQUEST),
+});
+
+/** Self-service profile edit (PUT /me/profile). Unknown keys are stripped, like every other schema here. */
+export const updateOwnProfileSchema = z.object({
+  displayName: trimmedName(191),
 });
 
 export const updateOrgUserRolesSchema = z.object({

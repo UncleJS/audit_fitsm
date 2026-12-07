@@ -21,6 +21,7 @@ import {
   revokeUserSessions,
   sessionCookieHeader,
   unauthorized,
+  updateOwnProfileSchema,
 } from "../support";
 import { dbUtcToIso } from "../validation";
 
@@ -209,6 +210,33 @@ export const registerAuthRoutes = (app: AppBase): AppBase =>
         sessionMaxExpiresAt: maxExpiresSec ? epochSecToIso(maxExpiresSec) : null,
         passwordChangedAt,
       };
+    })
+    .put("/me/profile", async ({ auth, body, set }) => {
+      if (!auth) {
+        set.status = 401;
+        return unauthorized;
+      }
+      const parsed = updateOwnProfileSchema.safeParse(body);
+      if (!parsed.success) {
+        set.status = 400;
+        return { error: "Invalid profile payload", details: parsed.error.flatten() };
+      }
+      const { displayName } = parsed.data;
+      // The session check reads display_name from the database on every request, so `auth.name` is current and
+      // the next GET /me shows the new name without reissuing the cookie. An unchanged name writes nothing.
+      if (displayName === auth.name) {
+        return { displayName };
+      }
+      const [result] = await db.execute(
+        "UPDATE users SET display_name = ?, updated_UTC = UTC_TIMESTAMP(3) WHERE id = ? AND archived_UTC IS NULL AND is_active = 1",
+        [displayName, auth.sub],
+      );
+      if (affectedRowsOf(result) !== 1) {
+        set.status = 409;
+        return { error: "The account was archived or deactivated while the profile was being updated." };
+      }
+      logSecurityEvent("profile_updated", { actor: auth.sub });
+      return { displayName };
     })
     .put("/me/password", async ({ auth, body, set, jwt, request, server, sessionAuthTime }) => {
       if (!auth) {
