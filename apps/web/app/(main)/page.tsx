@@ -14,9 +14,19 @@ import TrendViewSection from "../components/dashboard/trend-view";
 import PageSection from "../components/layout/page-section";
 import PageShell from "../components/layout/page-shell";
 import { Button } from "../components/ui/button";
-import { apiBaseUrl, apiErrorMessage, apiFetch, downloadFile, isAbortError, NETWORK_ERROR_MESSAGE } from "../lib/api";
+import {
+  apiBaseUrl,
+  apiErrorMessage,
+  apiFetch,
+  downloadFile,
+  ensureSession,
+  isAbortError,
+  type MeResponse,
+  NETWORK_ERROR_MESSAGE,
+} from "../lib/api";
 import { csvExportPath, readCsvBomPreference, saveCsvBomPreference } from "../lib/csv-download";
 import { localDateString } from "../lib/date-format";
+import { hasOrgRole } from "../lib/roles";
 import {
   aggregateTrendsByAudit,
   latestTrends,
@@ -33,6 +43,7 @@ type AuditRow = {
   audit_date_UTC: string;
   created_UTC?: string;
   updated_UTC?: string;
+  archived_UTC?: string;
 };
 
 export default function HomePage() {
@@ -55,7 +66,13 @@ export default function HomePage() {
   const [newAuditCertGoalLevel, setNewAuditCertGoalLevel] = useState("3");
   const [auditSheetOpen, setAuditSheetOpen] = useState(false);
   const [message, setMessage] = useState("");
+  const [me, setMe] = useState<MeResponse | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
+  const [archivedAudits, setArchivedAudits] = useState<AuditRow[]>([]);
+  const [archivedError, setArchivedError] = useState("");
+  const [restoringAuditId, setRestoringAuditId] = useState<number | null>(null);
   const clientDataControllerRef = useRef<AbortController | null>(null);
+  const archivedControllerRef = useRef<AbortController | null>(null);
 
   const loadClients = async () => {
     setClientsState("loading");
@@ -127,6 +144,58 @@ export default function HomePage() {
     setClientDataError([...new Set(errors.filter(Boolean))].join(" "));
   };
 
+  /** Archived audits of the selected client (lead auditor and up); restored ones move back to the main list. */
+  /** A newer call aborts older ones, so a slow response for a previous client never replaces the current list. */
+  const loadArchivedAudits = async (clientId: number) => {
+    archivedControllerRef.current?.abort();
+    const controller = new AbortController();
+    archivedControllerRef.current = controller;
+    const { signal } = controller;
+    setArchivedError("");
+    try {
+      const res = await apiFetch(`/orgs/${clientId}/audits?archived=1`, { signal });
+      if (!res.ok) {
+        const error = await apiErrorMessage(res, "Unable to load archived audits.");
+        if (signal.aborted) return;
+        setArchivedAudits([]);
+        setArchivedError(error);
+        return;
+      }
+      const rows = (await res.json()) as AuditRow[];
+      if (signal.aborted) return;
+      setArchivedAudits(rows);
+    } catch (error) {
+      if (signal.aborted || isAbortError(error)) return;
+      setArchivedAudits([]);
+      setArchivedError(NETWORK_ERROR_MESSAGE);
+    }
+  };
+
+  const restoreAudit = async (auditId: number) => {
+    setMessage("");
+    setRestoringAuditId(auditId);
+    try {
+      const res = await apiFetch(`/audits/${auditId}/restore`, { method: "POST" });
+      if (!res.ok) {
+        setMessage(await apiErrorMessage(res, "Audit restore failed."));
+        return;
+      }
+      setMessage(`Audit ${auditId} restored.`);
+      if (selectedClientId) {
+        await Promise.all([loadClientData(selectedClientId), loadArchivedAudits(selectedClientId)]);
+      }
+    } catch {
+      setMessage(`Audit restore failed. ${NETWORK_ERROR_MESSAGE}`);
+    } finally {
+      setRestoringAuditId(null);
+    }
+  };
+
+  // The roles decide which controls are shown; the API checks every request itself.
+  useEffect(() => {
+    void ensureSession().then(setMe);
+  }, []);
+
   // The Excel BOM option is shared with the audit page and read after mount (same first render on both sides).
   useEffect(() => {
     setCsvExcelBom(readCsvBomPreference());
@@ -149,6 +218,17 @@ export default function HomePage() {
     void loadClientData(selectedClientId);
     return () => clientDataControllerRef.current?.abort();
   }, [selectedClientId]);
+
+  const canSeeArchived = hasOrgRole(me, selectedClientId, "lead_auditor");
+
+  useEffect(() => {
+    archivedControllerRef.current?.abort();
+    setArchivedAudits([]);
+    setArchivedError("");
+    if (!selectedClientId || !showArchived || !canSeeArchived) return;
+    void loadArchivedAudits(selectedClientId);
+    return () => archivedControllerRef.current?.abort();
+  }, [selectedClientId, showArchived, canSeeArchived]);
 
   if (clientsState === "loading" && clients.length === 0) {
     return (
@@ -393,6 +473,15 @@ export default function HomePage() {
           updateAuditStatus,
           quickActionLabel,
           onOpenAuditSheet: () => setAuditSheetOpen(true),
+        }}
+        archived={{
+          canView: canSeeArchived,
+          show: showArchived,
+          setShow: setShowArchived,
+          rows: archivedAudits,
+          error: archivedError,
+          restoringAuditId,
+          restoreAudit: (auditId) => void restoreAudit(auditId),
         }}
       />
 

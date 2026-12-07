@@ -122,6 +122,35 @@ ROLES_TARGET_USER_ID="$(podman exec -e SESSION_COOKIE -e API_URL="${API_URL}" -e
 ')"
 [[ "${ROLES_TARGET_USER_ID}" =~ ^[1-9][0-9]*$ ]] || die "could not create the role-update target user"
 
+# Archiving org 1 (where the fuzz admin and its target viewer work) or the audits in it would hide most of the API
+# from the rest of the run: every org 1 route would answer 404. The archive/restore operations are therefore pointed
+# at a throwaway client and a throwaway audit created here. The audit lives in org 1, not in the throwaway client, so
+# a client archive never hides it; an archived throwaway audit hides nothing else.
+log "creating the throwaway client and audit for archive/restore"
+read -r ARCHIVE_CLIENT_ID ARCHIVE_AUDIT_ID < <(podman exec -e SESSION_COOKIE -e API_URL="${API_URL}" "${DEV_CTR}" bun -e '
+  const post = (path, body) =>
+    fetch(`${process.env.API_URL}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-audit-fitsm": "1", cookie: process.env.SESSION_COOKIE },
+      body: JSON.stringify(body),
+    });
+  const client = await post("/clients", { name: "Fuzz archive target" });
+  const clientBody = await client.json();
+  if (client.status !== 201 || !Number.isSafeInteger(clientBody.id)) {
+    console.error(`client create failed: ${client.status}`);
+    process.exit(1);
+  }
+  const audit = await post("/orgs/1/audits", { name: "Fuzz archive target", auditDate: "2026-01-01" });
+  const auditBody = await audit.json();
+  if (audit.status !== 201 || !Number.isSafeInteger(auditBody.id)) {
+    console.error(`audit create failed: ${audit.status}`);
+    process.exit(1);
+  }
+  console.log(`${clientBody.id} ${auditBody.id}`);
+') || true
+[[ "${ARCHIVE_CLIENT_ID:-}" =~ ^[1-9][0-9]*$ ]] || die "could not create the archive target client"
+[[ "${ARCHIVE_AUDIT_ID:-}" =~ ^[1-9][0-9]*$ ]] || die "could not create the archive target audit"
+
 log "running Schemathesis for up to ${MAX_TIME}s"
 # The cookie belongs to a random-password admin in a pod that is deleted at the end of this run.
 # - The session goes in through Schemathesis' OpenAPI auth config for the spec's `sessionCookie` scheme, not a fixed
@@ -146,13 +175,20 @@ log "running Schemathesis for up to ${MAX_TIME}s"
 #     that needs the current password, which the fuzzer never sends, so every generated currentPassword gets the
 #     documented 400 "Current password is incorrect" and, once the failed-login buckets for the admin email are full,
 #     the documented 429. positive_data_acceptance accepts both for this operation.
+#   - POST /clients/{orgId}/archive and /restore always target the throwaway client created above, and
+#     POST /audits/{auditId}/archive and /restore the throwaway audit, so the fuzzer never archives org 1 or the
+#     audits it works on. negative_data_rejection is off for the same reason as the role update (the fixed ID replaces
+#     the out-of-range ID of negative cases). The pair runs in any order, so positive_data_acceptance accepts the
+#     documented 404 (archive of an archived row) and 409 (restore of an active row).
 #   - The assessments, details and scope-targets writes take catalog codes (requirementCode, fieldKey, processCode)
 #     that exist only in the database; the spec can only describe their shape, so an unknown code gets the
 #     documented 400 {"error":"Invalid request payload","unknown":{...}}. positive_data_acceptance accepts that 400
 #     for these three operations only; every other check still runs on them.
 set +e
 FUZZ_SESSION="${SESSION_COOKIE#audit_fitsm_session=}" FUZZ_ROLES_USER_ID="${ROLES_TARGET_USER_ID}" \
+  FUZZ_ARCHIVE_CLIENT_ID="${ARCHIVE_CLIENT_ID}" FUZZ_ARCHIVE_AUDIT_ID="${ARCHIVE_AUDIT_ID}" \
   podman run -i --rm --pod "${CI_POD_NAME}" --label "${PROJECT_LABEL}" -e FUZZ_SESSION -e FUZZ_ROLES_USER_ID \
+  -e FUZZ_ARCHIVE_CLIENT_ID -e FUZZ_ARCHIVE_AUDIT_ID \
   --entrypoint sh "${SCHEMATHESIS_IMAGE}" -c '
     set -eu
     cat >/tmp/openapi.json
@@ -172,6 +208,18 @@ checks.negative_data_rejection.enabled = false
 include-name = "PUT /orgs/{orgId}/users/{userId}/password"
 parameters = { "path.userId" = "\${FUZZ_ROLES_USER_ID}" }
 checks.negative_data_rejection.enabled = false
+
+[[operations]]
+include-name = ["POST /clients/{orgId}/archive", "POST /clients/{orgId}/restore"]
+parameters = { "path.orgId" = "\${FUZZ_ARCHIVE_CLIENT_ID}" }
+checks.negative_data_rejection.enabled = false
+checks.positive_data_acceptance.expected-statuses = ["2xx", "401", "403", "404", "409"]
+
+[[operations]]
+include-name = ["POST /audits/{auditId}/archive", "POST /audits/{auditId}/restore"]
+parameters = { "path.auditId" = "\${FUZZ_ARCHIVE_AUDIT_ID}" }
+checks.negative_data_rejection.enabled = false
+checks.positive_data_acceptance.expected-statuses = ["2xx", "401", "403", "404", "409"]
 
 [[operations]]
 include-name = "PUT /me/password"

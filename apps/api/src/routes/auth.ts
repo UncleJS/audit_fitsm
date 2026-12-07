@@ -7,6 +7,7 @@ import { protectedBucketStore, trustedLoginSources } from "../rate-limit-db";
 import { epochSecToIso, nextTokenExpiry, sessionHardExpirySec } from "../session-lifetime";
 import type { AuthPayload, RowDataPacket } from "../support";
 import {
+  ACTIVE_ROLE_ROWS_SQL,
   affectedRowsOf,
   buildOrgRoles,
   clearSessionCookieHeader,
@@ -137,13 +138,7 @@ export const registerAuthRoutes = (app: AppBase): AppBase =>
       await recordLoginSuccess(protectedBucketStore, payload.email, ip, emailLimit);
       await trustedLoginSources.markTrusted(Number(user.id), sourceHash);
 
-      const [roleRows] = await db.query<RowDataPacket[]>(
-        `SELECT our.org_id, r.code AS role_code
-       FROM org_user_roles our
-       JOIN roles r ON r.id = our.role_id AND r.archived_UTC IS NULL
-       WHERE our.user_id = ? AND our.archived_UTC IS NULL`,
-        [user.id],
-      );
+      const [roleRows] = await db.query<RowDataPacket[]>(ACTIVE_ROLE_ROWS_SQL, [user.id]);
 
       const signed = await signSession(
         jwt.sign as unknown as SignFn,

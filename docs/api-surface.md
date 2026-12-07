@@ -89,8 +89,11 @@ Behavior notes:
 
 ## Clients (organizations)
 
-- `GET /clients`
+- `GET /clients` - `?archived=1` lists archived clients (system admin only)
 - `POST /clients`
+- `PUT /clients/:orgId` - body `{ name }`; renames the client and returns `{ id, name }`
+- `POST /clients/:orgId/archive` - returns `{ id, archived: true }`
+- `POST /clients/:orgId/restore` - returns `{ id, archived: false }`
 - `GET /roles`
 - `GET /orgs/:orgId/users`
 - `POST /orgs/:orgId/users`
@@ -109,14 +112,23 @@ Behavior notes:
 - `createOrgUser.roles` takes at most 20 role codes of up to 64 characters; emails are at most 191 characters
 - `POST /clients` with the name of an existing active client returns `409 {"error":"Client already exists"}`
 - `POST /orgs/:orgId/users` and `PUT /orgs/:orgId/users/:userId/roles` return `404 {"error":"Not found"}` for an organisation that does not exist (a system admin passes the role check for any `orgId`; everyone else gets `403`)
+- org-scoped routes (`/orgs/:orgId/...`) treat an archived client like a missing one: `404` for a system admin, `403` for everyone else, who no longer holds a role there. Two exceptions, for a system admin only, let its members be moved to another client: `GET /orgs/:orgId/users` lists them (with `can_reset_password: false`), and `PUT /orgs/:orgId/users/:userId/roles` with `{"roles":[]}` clears a membership. A non-empty roles `PUT` on an archived client still returns `404`
+- members of an archived client still count as members for the one-client rule: adding them to another client returns `409` until a system admin clears their roles in the archived client
+- `PUT /clients/:orgId`, `POST /clients/:orgId/archive` and `POST /clients/:orgId/restore` are system-admin only: `401` without a session, `403` for any other role, `400` for a bad payload (rename) or `orgId`, then `404 {"error":"Not found"}` for a missing client (or, for rename and archive, an archived one). Rename checks the client before the name, so a missing or archived client gets `404`, never `409`
+- renaming onto the name of another active client, or restoring onto one, returns `409 {"error":"Client already exists"}`; restoring an active client returns `409 {"error":"Client is already active"}`
+- archiving a client hides it and its audits everywhere; its users keep their accounts but lose the roles they hold through it until it is restored. See [security-model.md](security-model.md#archived-clients-and-audits)
+- `GET /clients?archived=1` returns `archived_UTC` per client, newest first; other `archived` values return `400`, and callers who are not system admins get `403`
 
 [↑ Back to TOC](#table-of-contents)
 
 ## Audits
 
-- `GET /orgs/:orgId/audits`
+- `GET /orgs/:orgId/audits` - `?archived=1` lists archived audits (lead auditor and up)
 - `POST /orgs/:orgId/audits`
+- `PUT /audits/:auditId` - body `{ name?, auditDate? }` (at least one); returns `{ id, name, auditDate }`
 - `PUT /audits/:auditId/status`
+- `POST /audits/:auditId/archive` - returns `{ id, archived: true }`
+- `POST /audits/:auditId/restore` - returns `{ id, archived: false }`
 - `GET /audits/:auditId/workspace`
 
 Behavior notes:
@@ -126,6 +138,11 @@ Behavior notes:
 - creating an audit in an archived org returns `409 {"error":"Organisation is archived"}` to a system admin and `404` to everyone else
 - the workspace returns `version` (and `updatedAt`) per requirement and per detail row, and on the conclusion, to send back as `baseVersion`
 - `GET /audits/:auditId/workspace` returns the combined payload used by the audit page
+- `PUT /audits/:auditId`, archive and restore need lead auditor, org admin or system admin in the audit's client: `401` without a session, `400` for a bad payload, `404 {"error":"Audit not found"}` for a missing or archived audit (restore: a missing one) or for a caller with no role in its client, `403` for members below lead auditor. Lead roles may still edit or archive a completed audit, as with other writes
+- the edit uses the create validators (name 2-255 characters after trimming, a real `auditDate`); an edit that changes nothing returns `200` without writing. A name already used by another active audit in the client returns `409 {"error":"An audit with this name already exists for this client"}`
+- archiving keeps the status; the audit disappears from the audit list, the workspace, trends and exports, and every write to it returns `404`. Restoring an active audit returns `409 {"error":"Audit is already active"}`, and restoring onto a name now used by an active audit returns the duplicate-name `409`
+- `GET /orgs/:orgId/audits?archived=1` returns `archived_UTC` per audit, newest first; other `archived` values return `400`. Viewers and auditors get `403`
+- edits, archives and restores are recorded in the activity log (`audit_updated`, `audit_archived`, `audit_restored`)
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -170,6 +187,7 @@ Behavior notes:
 Behavior notes:
 
 - PDF generation is limited per user to `PDF_EXPORT_LIMIT` (default 5) per `PDF_EXPORT_WINDOW_SEC` (default 300); beyond that it returns `429` with `retry-after`
+- an audit (or its client) archived while its PDF is being generated gets no export: the export transaction locks the audit row and share-locks the client first, and returns `404 {"error":"Audit not found"}` if either is gone
 - only the newest `PDF_EXPORT_KEEP` (default 10) PDFs per audit are kept; older files are deleted and their rows archived
 
 [↑ Back to TOC](#table-of-contents)

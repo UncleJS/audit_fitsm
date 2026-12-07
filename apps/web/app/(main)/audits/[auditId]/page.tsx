@@ -9,6 +9,7 @@ import { useParams } from "next/navigation";
 import type React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityPanel } from "../../../components/audit-workspace/activity-panel";
+import { AuditSettingsCard } from "../../../components/audit-workspace/audit-settings-card";
 import { ConclusionPanel } from "../../../components/audit-workspace/conclusion-panel";
 import { ConflictBanner, type ConflictRow } from "../../../components/audit-workspace/conflict-banner";
 import { DetailsPanel } from "../../../components/audit-workspace/details-panel";
@@ -1193,6 +1194,19 @@ export default function AuditWorkspacePage() {
               </CardContent>
             </Card>
           </div>
+
+          {canLeadEdit ? (
+            <AuditSettingsCard
+              audit={workspace.audit}
+              onSaved={async (saved) => {
+                setMessage(saved);
+                await loadWorkspace("merge");
+              }}
+              onArchived={() => {
+                window.location.href = "/";
+              }}
+            />
+          ) : null}
         </PageSection>
 
         <ConflictBanner rows={conflictRows} onResolve={resolveConflict} />

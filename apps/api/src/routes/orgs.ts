@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 UncleJS
 import type { AppBase } from "../app-base";
+import { parseArchivedFlag } from "../archive-logic";
 import {
   type MembershipRow,
   type MembershipSummary,
@@ -13,6 +14,7 @@ import {
 import { resetUserPasswordSchema } from "../password-policy";
 import type { AuthPayload, Queryable, RowDataPacket } from "../support";
 import {
+  activeOrgExists,
   affectedRowsOf,
   createClientSchema,
   createOrgUserSchema,
@@ -28,8 +30,10 @@ import {
   isSystemAdmin,
   logSecurityEvent,
   notFound,
+  orgArchiveState,
   revokeUserSessions,
   unauthorized,
+  updateClientSchema,
   updateOrgUserRolesSchema,
   withTransaction,
 } from "../support";
@@ -234,21 +238,46 @@ export const createOrAttachOrgUser = async (
   return { userId: targetUserId, existingUser: existingUserId !== null };
 };
 
-/**
- * Whether the org row exists (archived or not). A system admin passes the org role check for any orgId, so without
- * this a missing org would reach the INSERT and fail its foreign key (a generic 400) instead of answering 404.
- */
-const orgExists = async (orgId: number): Promise<boolean> => {
-  const [rows] = await db.query<RowDataPacket[]>("SELECT id FROM organizations WHERE id = ? LIMIT 1", [orgId]);
+// A system admin passes the org role check for any orgId, so the org routes call activeOrgExists: a missing org
+// would otherwise reach the INSERT and fail its foreign key (a generic 400), and an archived client is unreachable.
+
+const DUPLICATE_CLIENT_MESSAGE = "Client already exists";
+
+/** An active client other than `exceptOrgId` already uses this name. */
+const activeClientNameTaken = async (name: string, exceptOrgId: number): Promise<boolean> => {
+  const [rows] = await db.query<RowDataPacket[]>(
+    "SELECT id FROM organizations WHERE name = ? AND archived_UTC IS NULL AND id <> ? LIMIT 1",
+    [name, exceptOrgId],
+  );
   return rows.length > 0;
 };
 
 export const registerOrgRoutes = (app: AppBase): AppBase =>
   app
-    .get("/clients", async ({ auth, set }) => {
+    .get("/clients", async ({ auth, query, set }) => {
       if (!auth) {
         set.status = 401;
         return unauthorized;
+      }
+      const archived = parseArchivedFlag(query?.archived);
+      if (archived === null) {
+        set.status = 400;
+        return { error: "Invalid query parameter", details: { archived: ["Use 0 or 1"] } };
+      }
+
+      if (archived) {
+        // Only a system admin can restore a client, so only a system admin lists archived ones.
+        if (!isSystemAdmin(auth)) {
+          set.status = 403;
+          return forbidden;
+        }
+        const [rows] = await db.query<RowDataPacket[]>(
+          `SELECT id, name, created_UTC, updated_UTC, archived_UTC
+         FROM organizations
+         WHERE archived_UTC IS NOT NULL
+         ORDER BY archived_UTC DESC, id DESC`,
+        );
+        return rows;
       }
 
       if (isSystemAdmin(auth)) {
@@ -304,7 +333,7 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
 
       if (existingRows.length) {
         set.status = 409;
-        return { error: "Client already exists" };
+        return { error: DUPLICATE_CLIENT_MESSAGE };
       }
 
       // A concurrent create with the same name hits uq on the active name; the global error handler maps that to 409.
@@ -337,6 +366,149 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
       set.status = 201;
       return { id: orgId, name: clientName };
     })
+    .put("/clients/:orgId", async ({ auth, params, body, set }) => {
+      const orgId = Number(params.orgId);
+
+      if (!auth) {
+        set.status = 401;
+        return unauthorized;
+      }
+      // System admin only: clients are created by system admins, and an org_admin rename would turn the 409 on a
+      // duplicate into an oracle for other clients' names (see docs/security-model.md).
+      if (!isSystemAdmin(auth)) {
+        set.status = 403;
+        return forbidden;
+      }
+      const parsed = updateClientSchema.safeParse(body);
+      if (!parsed.success) {
+        set.status = 400;
+        return { error: "Invalid client payload", details: parsed.error.flatten() };
+      }
+      const name = parsed.data.name;
+      // 404 before 409, so a missing or archived client never reports a name clash. The transaction re-checks.
+      if (!(await activeOrgExists(orgId))) {
+        set.status = 404;
+        return notFound;
+      }
+      if (await activeClientNameTaken(name, orgId)) {
+        set.status = 409;
+        return { error: DUPLICATE_CLIENT_MESSAGE };
+      }
+
+      let outcome: { found: false } | { found: true; oldName: string };
+      try {
+        outcome = await withTransaction(async (conn) => {
+          const [rows] = await conn.query<RowDataPacket[]>(
+            "SELECT name FROM organizations WHERE id = ? AND archived_UTC IS NULL FOR UPDATE",
+            [orgId],
+          );
+          if (!rows.length) return { found: false };
+          const oldName = String(rows[0].name);
+          if (oldName !== name) {
+            await conn.execute("UPDATE organizations SET name = ?, updated_UTC = UTC_TIMESTAMP(3) WHERE id = ?", [
+              name,
+              orgId,
+            ]);
+          }
+          return { found: true, oldName };
+        });
+      } catch (error) {
+        if (isDuplicateKeyError(error)) {
+          set.status = 409;
+          return { error: DUPLICATE_CLIENT_MESSAGE };
+        }
+        throw error;
+      }
+      if (!outcome.found) {
+        set.status = 404;
+        return notFound;
+      }
+      if (outcome.oldName !== name) {
+        logSecurityEvent("client_renamed", { actor: auth.sub, org: orgId });
+      }
+
+      return { id: orgId, name };
+    })
+    .post("/clients/:orgId/archive", async ({ auth, params, set }) => {
+      const orgId = Number(params.orgId);
+
+      if (!auth) {
+        set.status = 401;
+        return unauthorized;
+      }
+      if (!isSystemAdmin(auth)) {
+        set.status = 403;
+        return forbidden;
+      }
+
+      // The exclusive row lock waits for in-flight audit writes, which share-lock the client row.
+      const archived = await withTransaction(async (conn) => {
+        const [rows] = await conn.query<RowDataPacket[]>(
+          "SELECT id FROM organizations WHERE id = ? AND archived_UTC IS NULL FOR UPDATE",
+          [orgId],
+        );
+        if (!rows.length) return false;
+        await conn.execute(
+          "UPDATE organizations SET archived_UTC = UTC_TIMESTAMP(3), updated_UTC = UTC_TIMESTAMP(3) WHERE id = ?",
+          [orgId],
+        );
+        return true;
+      });
+      if (!archived) {
+        set.status = 404;
+        return notFound;
+      }
+      logSecurityEvent("client_archived", { actor: auth.sub, org: orgId });
+
+      return { id: orgId, archived: true };
+    })
+    .post("/clients/:orgId/restore", async ({ auth, params, set }) => {
+      const orgId = Number(params.orgId);
+
+      if (!auth) {
+        set.status = 401;
+        return unauthorized;
+      }
+      if (!isSystemAdmin(auth)) {
+        set.status = 403;
+        return forbidden;
+      }
+
+      let outcome: "restored" | "missing" | "active";
+      try {
+        outcome = await withTransaction(async (conn) => {
+          const [rows] = await conn.query<RowDataPacket[]>(
+            "SELECT archived_UTC FROM organizations WHERE id = ? FOR UPDATE",
+            [orgId],
+          );
+          if (!rows.length) return "missing";
+          if (rows[0].archived_UTC === null) return "active";
+          // The unique active-name key rejects a restore onto a name now used by another active client.
+          await conn.execute(
+            "UPDATE organizations SET archived_UTC = NULL, updated_UTC = UTC_TIMESTAMP(3) WHERE id = ?",
+            [orgId],
+          );
+          return "restored";
+        });
+      } catch (error) {
+        if (isDuplicateKeyError(error)) {
+          set.status = 409;
+          return { error: DUPLICATE_CLIENT_MESSAGE };
+        }
+        throw error;
+      }
+      if (outcome === "missing") {
+        set.status = 404;
+        return notFound;
+      }
+      if (outcome === "active") {
+        set.status = 409;
+        return { error: "Client is already active" };
+      }
+      logSecurityEvent("client_restored", { actor: auth.sub, org: orgId });
+
+      return { id: orgId, archived: false };
+    })
     .get("/roles", async ({ auth, set }) => {
       if (!auth) {
         set.status = 401;
@@ -364,6 +536,15 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
         set.status = 403;
         return forbidden;
       }
+      // A system admin may list the members of an archived client, so they can be cleared out of it and moved to
+      // another client (memberships in archived clients still count for the one-client rule). Others never get here
+      // for an archived client: their roles in it are dropped, so the role check above already answered 403.
+      const orgState = await orgArchiveState(orgId);
+      if (orgState === "missing" || (orgState === "archived" && !isSystemAdmin(auth))) {
+        set.status = 404;
+        return notFound;
+      }
+      const orgArchived = orgState === "archived";
 
       const [rows] = await db.query<RowDataPacket[]>(
         `SELECT
@@ -419,7 +600,9 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
           .map((role) => role.trim())
           .filter(Boolean),
         // Same rule and account checks as the reset itself, so the button shows only where the reset can succeed.
+        // The reset route answers 404 for an archived client, so the action is never offered there.
         can_reset_password:
+          !orgArchived &&
           passwordResetDenial(
             caller,
             orgId,
@@ -448,7 +631,7 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
         set.status = 400;
         return { error: "Invalid user payload", details: parsed.error.flatten() };
       }
-      if (!(await orgExists(orgId))) {
+      if (!(await activeOrgExists(orgId))) {
         set.status = 404;
         return notFound;
       }
@@ -526,7 +709,11 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
         set.status = 400;
         return { error: "Invalid roles payload", details: parsed.error.flatten() };
       }
-      if (!(await orgExists(orgId))) {
+      // In an archived client the only allowed change is a system admin clearing a membership (an empty roles
+      // array), so its members can be moved to another client. Anything else answers 404, as for a missing client.
+      const orgState = await orgArchiveState(orgId);
+      const clearingArchived = orgState === "archived" && isSystemAdmin(auth) && parsed.data.roles.length === 0;
+      if (orgState === "missing" || (orgState === "archived" && !clearingArchived)) {
         set.status = 404;
         return notFound;
       }
@@ -555,9 +742,10 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
       }
 
       const callerIsSystemAdmin = isSystemAdmin(auth);
+      let clearedRows = 0;
 
       try {
-        return await withTransaction(async (conn) => {
+        const result = await withTransaction(async (conn) => {
           const [userRows] = await conn.query<RowDataPacket[]>(
             "SELECT id FROM users WHERE id = ? AND archived_UTC IS NULL LIMIT 1 FOR UPDATE",
             [userId],
@@ -589,7 +777,8 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
                AND r.code <> 'system_admin'`,
               [orgId, userId],
             );
-            if (affectedRowsOf(archiveResult) > 0) {
+            clearedRows = affectedRowsOf(archiveResult);
+            if (clearedRows > 0) {
               await revokeUserSessions(userId, conn);
             }
             return { userId, roles: [] as string[], archivedInOrg: true };
@@ -633,6 +822,16 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
           }
           return { userId, roles: foundCodes, archivedInOrg: false };
         });
+        // Logged after the commit; only a system admin can reach this for an archived client.
+        if (clearingArchived) {
+          logSecurityEvent("archived_client_roles_cleared", {
+            actor: auth.sub,
+            target: userId,
+            org: orgId,
+            rows: clearedRows,
+          });
+        }
+        return result;
       } catch (error) {
         if (error instanceof OrgWriteRejected) {
           set.status = error.httpStatus;
@@ -666,7 +865,7 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
         set.status = 400;
         return { error: "Invalid password payload", details: parsed.error.flatten() };
       }
-      if (!(await orgExists(orgId))) {
+      if (!(await activeOrgExists(orgId))) {
         set.status = 404;
         return notFound;
       }

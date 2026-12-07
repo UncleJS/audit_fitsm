@@ -22,6 +22,7 @@ import {
   NETWORK_ERROR_MESSAGE,
   redirectToLogin,
 } from "../../lib/api";
+import { isSystemAdmin } from "../../lib/roles";
 import { decodeHtmlEntities } from "../../lib/text-format";
 
 type ClientRow = { id: number; name: string };
@@ -519,6 +520,7 @@ export default function AdminPage() {
                 clients={clients}
                 selectedClientId={selectedClientId}
                 setSelectedClientId={setSelectedClientId}
+                manage={{ isSystemAdmin: isSystemAdmin(me), reloadClients: loadClients, notify: setMessage }}
               />
             </TabsContent>
 

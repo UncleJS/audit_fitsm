@@ -8,6 +8,7 @@ import { checkProtectedRateLimit } from "../rate-limit";
 import { protectedBucketStore } from "../rate-limit-db";
 import type { RowDataPacket } from "../support";
 import {
+  activeOrgExists,
   buildAuditPdfReport,
   canAccessAudit,
   config,
@@ -21,6 +22,7 @@ import {
   insertIdOf,
   join,
   mkdir,
+  notFound,
   queryValue,
   randomUUID,
   readFileFs,
@@ -47,6 +49,9 @@ const downloadHeaders = (request: Request, contentHeaders: Record<string, string
  * Keeps only the newest PDF_EXPORT_KEEP exports of an audit: older rows are archived and their files deleted.
  * Runs after the new export committed; a failure here is logged and never fails the export itself.
  */
+/** Thrown inside the PDF export transaction when the audit or its client was archived meanwhile. */
+class ExportTargetGone extends Error {}
+
 const pruneOldExports = async (auditId: number): Promise<void> => {
   try {
     const [rows] = await db.query<RowDataPacket[]>(
@@ -195,6 +200,10 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
       if (bom === null) {
         set.status = 400;
         return { error: "Invalid bom. Use 0|1" };
+      }
+      if (!(await activeOrgExists(orgId))) {
+        set.status = 404;
+        return notFound;
       }
 
       const [rows] = await db.query<RowDataPacket[]>(
@@ -383,6 +392,16 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
       let exportId: number;
       try {
         exportId = await withTransaction(async (conn) => {
+          // Same lock order as every audit write: the audit row, then a shared lock on its client. An audit (or
+          // client) archived while the PDF was being generated gets no export row and no file.
+          const [locked] = await conn.query<RowDataPacket[]>(
+            "SELECT id FROM audits WHERE id = ? AND archived_UTC IS NULL FOR UPDATE",
+            [auditId],
+          );
+          if (!locked.length || !(await activeOrgExists(Number(audit.org_id), conn, "share"))) {
+            throw new ExportTargetGone();
+          }
+
           await conn.execute(
             `UPDATE audit_pdf_exports
            SET is_current = 0, updated_UTC = UTC_TIMESTAMP(3)
@@ -408,6 +427,10 @@ export const registerExportRoutes = (app: AppBase): AppBase =>
       } catch (error) {
         if (fileWritten) {
           await rm(absPath, { force: true }).catch(() => undefined);
+        }
+        if (error instanceof ExportTargetGone) {
+          set.status = 404;
+          return { error: "Audit not found" };
         }
         throw error;
       }

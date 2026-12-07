@@ -12,6 +12,7 @@ import { applySessionCookieSecure, sessionCookieSecure } from "./session-cookie"
 import { authTimeOf, isPastSessionMaxAge } from "./session-lifetime";
 import type { AuthPayload, RowDataPacket } from "./support";
 import {
+  ACTIVE_ROLE_ROWS_SQL,
   anonymousSession,
   applyCorsHeaders,
   buildOrgRoles,
@@ -308,13 +309,7 @@ export const createAppBase = () => {
         return anonymousSession;
       }
 
-      const [roleRows] = await db.query<RowDataPacket[]>(
-        `SELECT our.org_id, r.code AS role_code
-       FROM org_user_roles our
-       JOIN roles r ON r.id = our.role_id AND r.archived_UTC IS NULL
-       WHERE our.user_id = ? AND our.archived_UTC IS NULL`,
-        [userId],
-      );
+      const [roleRows] = await db.query<RowDataPacket[]>(ACTIVE_ROLE_ROWS_SQL, [userId]);
 
       return {
         auth: {

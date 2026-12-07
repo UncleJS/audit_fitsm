@@ -38,6 +38,10 @@
           "audit_date_UTC": {
             "type": "string",
             "format": "date"
+          },
+          "archived_UTC": {
+            "type": ["string", "null"],
+            "description": "Set only in the archived list (archived=1): when the audit was archived, UTC"
           }
         }
       },
@@ -609,8 +613,41 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "400": {
+            "description": "An archived value other than 0 or 1",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "archived=1 by a caller who is not a system admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": ["0", "1"],
+              "default": "0"
+            },
+            "description": "1 lists archived clients instead (system admin only); 0 (the default) lists active clients. Anything else returns 400."
+          }
+        ]
       },
       "post": {
         "summary": "Create new client (system admin)",
@@ -664,6 +701,189 @@
         ]
       }
     },
+    "/clients/{orgId}": {
+      "put": {
+        "summary": "Rename a client (system admin)",
+        "description": "System admin only. org_admins cannot rename: the duplicate-name 409 would reveal other clients' names. A missing or archived client answers 404 before any name clash is checked.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "description": "Positive integer ID; anything else returns 400"
+          },
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                  "name": {
+                    "$ref": "#/components/schemas/ClientName"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Renamed; returns {id, name}"
+          },
+          "403": {
+            "description": "Forbidden, or missing CSRF header"
+          },
+          "400": {
+            "description": "Invalid or malformed payload"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Client not found, or archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another active client already has this name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/clients/{orgId}/archive": {
+      "post": {
+        "summary": "Archive a client (system admin)",
+        "description": "Its audits become unreachable and its members lose the access the client gave them; their accounts stay. Logged as a client_archived security event.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "description": "Positive integer ID; anything else returns 400"
+          },
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Archived; returns {id, archived: true}"
+          },
+          "403": {
+            "description": "Forbidden, or missing CSRF header"
+          },
+          "400": {
+            "description": "Invalid or malformed payload"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Client not found, or already archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/clients/{orgId}/restore": {
+      "post": {
+        "summary": "Restore an archived client (system admin)",
+        "description": "Logged as a client_restored security event.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "description": "Positive integer ID; anything else returns 400"
+          },
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Restored; returns {id, archived: false}"
+          },
+          "403": {
+            "description": "Forbidden, or missing CSRF header"
+          },
+          "400": {
+            "description": "Invalid or malformed payload"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Client not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The client is already active, or another active client now has its name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/roles": {
       "get": {
         "summary": "List assignable roles",
@@ -712,6 +932,16 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "Client not found. A system admin may still list the users of an archived client; everyone else holds no role there and gets 403",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       },
@@ -747,7 +977,7 @@
             "description": "Forbidden, or missing CSRF header"
           },
           "404": {
-            "description": "The organisation does not exist",
+            "description": "The organisation does not exist or is archived",
             "content": {
               "application/json": {
                 "schema": {
@@ -855,7 +1085,7 @@
             "$ref": "#/components/responses/PayloadTooLarge"
           },
           "404": {
-            "description": "The organisation does not exist, or the user does not exist or has no membership (active or archived) in this org (system admins may manage any user)",
+            "description": "The organisation does not exist, or is archived and the request is not a system admin clearing roles (an empty roles array); or the user does not exist or has no membership (active or archived) in this org (system admins may manage any user)",
             "content": {
               "application/json": {
                 "schema": {
@@ -984,7 +1214,7 @@
             }
           },
           "404": {
-            "description": "The organisation does not exist, or the user does not exist or has no membership (active or archived) in this org (system admins may reset any user)",
+            "description": "The organisation does not exist or is archived, or the user does not exist or has no membership (active or archived) in this org (system admins may reset any user)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1026,6 +1256,17 @@
               "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
+          },
+          {
+            "name": "archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": ["0", "1"],
+              "default": "0"
+            },
+            "description": "1 lists archived audits instead of active ones (lead_auditor or higher); 0 (the default) lists active audits. Anything else returns 400."
           }
         ],
         "responses": {
@@ -1043,13 +1284,30 @@
             }
           },
           "400": {
-            "$ref": "#/components/responses/InvalidId"
+            "description": "Invalid path ID, or an archived value other than 0 or 1",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
-            "description": "Role not allowed",
+            "description": "Role not allowed (archived=1 needs lead_auditor or higher)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Client not found, or archived (system admins)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1058,7 +1316,8 @@
               }
             }
           }
-        }
+        },
+        "description": "Archived audits are left out unless archived=1. A missing or archived client answers 404 to system admins; other callers have no role there and get 403."
       },
       "post": {
         "summary": "Create organization audit",
@@ -1143,6 +1402,180 @@
           }
         },
         "description": "auditDate must be a real yyyy-MM-dd date with a year from 1900 to 2999."
+      }
+    },
+    "/audits/{auditId}": {
+      "put": {
+        "summary": "Edit an audit's name and/or date (lead_auditor, org_admin, system admin)",
+        "description": "Send name, auditDate or both, with the same rules as creating an audit. A completed audit follows the normal lock: the lead roles that may edit it are the only ones allowed here. Unchanged values return 200 without logging an event. Archived audits, and audits of archived clients, return 404.",
+        "parameters": [
+          {
+            "name": "auditId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "description": "Positive integer ID; anything else returns 400"
+          },
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "$ref": "#/components/schemas/AuditName"
+                  },
+                  "auditDate": {
+                    "type": "string",
+                    "format": "date",
+                    "pattern": "^(?:19|2[0-9])[0-9]{2}-[0-9]{2}-[0-9]{2}$",
+                    "description": "Real calendar date, yyyy-MM-dd, year 1900-2999"
+                  }
+                },
+                "anyOf": [
+                  {
+                    "required": ["name"]
+                  },
+                  {
+                    "required": ["auditDate"]
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated; returns {id, name, auditDate}"
+          },
+          "403": {
+            "description": "Forbidden, or missing CSRF header"
+          },
+          "400": {
+            "description": "Invalid or malformed payload"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another active audit of this client already has this name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/audits/{auditId}/archive": {
+      "post": {
+        "summary": "Archive an audit (soft delete; lead_auditor, org_admin, system admin)",
+        "description": "Sets archived_UTC and keeps the status, so a restore brings the audit back as it was. An archived audit leaves lists, reads and exports, and every write to it returns 404.",
+        "parameters": [
+          {
+            "name": "auditId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "description": "Positive integer ID; anything else returns 400"
+          },
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Archived; returns {id, archived: true}"
+          },
+          "403": {
+            "description": "Forbidden, or missing CSRF header"
+          },
+          "400": {
+            "description": "Invalid or malformed payload"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/audits/{auditId}/restore": {
+      "post": {
+        "summary": "Restore an archived audit (lead_auditor, org_admin, system admin)",
+        "parameters": [
+          {
+            "name": "auditId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "description": "Positive integer ID; anything else returns 400"
+          },
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Restored; returns {id, archived: false}"
+          },
+          "403": {
+            "description": "Forbidden, or missing CSRF header"
+          },
+          "400": {
+            "description": "Invalid or malformed payload"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The audit is already active, or another active audit of this client now has its name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/audits/{auditId}/status": {
@@ -2203,6 +2636,16 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "Client not found, or archived (system admins; others get 403)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -2431,6 +2874,16 @@
           },
           "403": {
             "description": "Role not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Client not found, or archived (system admins; others get 403)",
             "content": {
               "application/json": {
                 "schema": {

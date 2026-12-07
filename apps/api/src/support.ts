@@ -249,25 +249,6 @@ export const isSystemAdmin = (auth: AuthPayload | null): boolean => {
   return Object.values(auth.orgRoles).flat().includes("system_admin");
 };
 
-export const getUserScope = async (userId: number): Promise<{ orgIds: number[]; hasSystemAdmin: boolean }> => {
-  const [rows] = await db.query<RowDataPacket[]>(
-    `SELECT our.org_id, r.code AS role_code
-     FROM org_user_roles our
-     JOIN roles r ON r.id = our.role_id AND r.archived_UTC IS NULL
-     WHERE our.user_id = ?
-       AND our.archived_UTC IS NULL`,
-    [userId],
-  );
-
-  const orgIds = Array.from(new Set(rows.map((row) => Number(row.org_id)).filter((value) => Number.isFinite(value))));
-  const hasSystemAdminRole = rows.some((row) => String(row.role_code) === "system_admin");
-
-  return {
-    orgIds,
-    hasSystemAdmin: hasSystemAdminRole,
-  };
-};
-
 export const getAccessibleOrgIds = (auth: AuthPayload | null): number[] => {
   if (!auth) return [];
   return Object.entries(auth.orgRoles)
@@ -276,11 +257,55 @@ export const getAccessibleOrgIds = (auth: AuthPayload | null): number[] => {
     .filter((value) => Number.isFinite(value));
 };
 
+/**
+ * Role rows of a user's active memberships, for the session (login and every request). A membership in an archived
+ * client grants nothing, so its members lose access through it while keeping their accounts. A system_admin grant
+ * is exempt: it is global, and archiving the client that happens to hold it must not lock the admins out.
+ */
+export const ACTIVE_ROLE_ROWS_SQL = `SELECT our.org_id, r.code AS role_code
+       FROM org_user_roles our
+       JOIN roles r ON r.id = our.role_id AND r.archived_UTC IS NULL
+       JOIN organizations o ON o.id = our.org_id
+       WHERE our.user_id = ? AND our.archived_UTC IS NULL
+         AND (o.archived_UTC IS NULL OR r.code = 'system_admin')`;
+
+/**
+ * Whether the org exists and is not archived. A system admin passes every org role check, so org-scoped routes
+ * call this to answer 404 for a missing or archived client instead of acting on it. With `lock`, the row is
+ * share-locked for the rest of the transaction, so the client cannot be archived until it commits.
+ */
+export const activeOrgExists = async (
+  orgId: number,
+  executor: Queryable = db,
+  lock: "share" | "none" = "none",
+): Promise<boolean> => {
+  const lockClause = lock === "share" ? " LOCK IN SHARE MODE" : "";
+  const [rows] = await executor.query<RowDataPacket[]>(
+    `SELECT id FROM organizations WHERE id = ? AND archived_UTC IS NULL LIMIT 1${lockClause}`,
+    [orgId],
+  );
+  return rows.length > 0;
+};
+
+/**
+ * "active", "archived" or "missing" for an org. Used where a system admin may still act on an archived client
+ * (listing its members and clearing their roles); everything else uses activeOrgExists.
+ */
+export const orgArchiveState = async (orgId: number): Promise<"active" | "archived" | "missing"> => {
+  const [rows] = await db.query<RowDataPacket[]>("SELECT archived_UTC FROM organizations WHERE id = ? LIMIT 1", [
+    orgId,
+  ]);
+  if (!rows.length) return "missing";
+  return rows[0].archived_UTC === null ? "active" : "archived";
+};
+
+/** An active audit in an active client; an archived audit, or any audit of an archived client, reads as missing. */
 export const getAuditMeta = async (auditId: number): Promise<{ orgId: number; status: string } | null> => {
   const [rows] = await db.query<RowDataPacket[]>(
-    `SELECT org_id, status
-     FROM audits
-     WHERE id = ? AND archived_UTC IS NULL
+    `SELECT a.org_id, a.status
+     FROM audits a
+     JOIN organizations o ON o.id = a.org_id AND o.archived_UTC IS NULL
+     WHERE a.id = ? AND a.archived_UTC IS NULL
      LIMIT 1`,
     [auditId],
   );
@@ -399,13 +424,28 @@ const goalLevel = z.preprocess(
   z.number().int().min(1).max(4),
 );
 
+const auditDate = z.string().refine(isRealCalendarDate, {
+  message: `auditDate must be a real calendar date (yyyy-MM-dd, years ${MIN_AUDIT_YEAR}-${MAX_AUDIT_YEAR})`,
+});
+
 export const createAuditSchema = z.object({
   name: trimmedName(255),
-  auditDate: z.string().refine(isRealCalendarDate, {
-    message: `auditDate must be a real calendar date (yyyy-MM-dd, years ${MIN_AUDIT_YEAR}-${MAX_AUDIT_YEAR})`,
-  }),
+  auditDate,
   certGoalLevel: goalLevel.default(3),
 });
+
+/** PUT /audits/:auditId: the create validators, both fields optional, at least one required. */
+export const updateAuditSchema = z
+  .object({
+    name: trimmedName(255).optional(),
+    auditDate: auditDate.optional(),
+  })
+  .refine((value) => value.name !== undefined || value.auditDate !== undefined, {
+    message: "Send name, auditDate or both",
+  });
+
+/** PUT /clients/:orgId: the same name rule as creating a client. */
+export const updateClientSchema = createClientSchema;
 
 export const updateStatusSchema = z.object({
   status: z.enum(["draft", "in_progress", "completed"]),

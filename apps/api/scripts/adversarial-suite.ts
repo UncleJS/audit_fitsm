@@ -184,7 +184,7 @@ type Requirement = {
 };
 type Group = { processCode: string; certGoalLevel: number | null; requirements: Requirement[] };
 type Workspace = {
-  audit: { status: string };
+  audit: { status: string; name: string; audit_date_UTC: string };
   groupedProcesses: Group[];
   details: Array<{
     field_key: string;
@@ -1145,7 +1145,11 @@ const main = async (): Promise<void> => {
     { method: "POST", path: "/auth/refresh" },
     { method: "GET", path: "/me" },
     { method: "GET", path: "/clients" },
+    { method: "GET", path: "/clients?archived=1" },
     { method: "POST", path: "/clients", body: {} },
+    { method: "PUT", path: `/clients/${orgA}`, body: {} },
+    { method: "POST", path: `/clients/${orgA}/archive`, body: {} },
+    { method: "POST", path: `/clients/${orgA}/restore`, body: {} },
     { method: "GET", path: "/roles" },
     { method: "GET", path: `/orgs/${orgA}/users` },
     { method: "POST", path: `/orgs/${orgA}/users`, body: {} },
@@ -1153,7 +1157,11 @@ const main = async (): Promise<void> => {
     { method: "PUT", path: `/orgs/${orgA}/users/${userIds.A.viewer}/password`, body: {} },
     { method: "PUT", path: "/me/password", body: {} },
     { method: "GET", path: `/orgs/${orgA}/audits` },
+    { method: "GET", path: `/orgs/${orgA}/audits?archived=1` },
     { method: "POST", path: `/orgs/${orgA}/audits`, body: {} },
+    { method: "PUT", path: `/audits/${auditProg}`, body: {} },
+    { method: "POST", path: `/audits/${auditProg}/archive`, body: {} },
+    { method: "POST", path: `/audits/${auditProg}/restore`, body: {} },
     { method: "PUT", path: `/audits/${auditProg}/status`, body: {} },
     { method: "GET", path: `/audits/${auditProg}/workspace` },
     { method: "PUT", path: `/audits/${auditProg}/scope-targets`, body: {} },
@@ -1279,6 +1287,17 @@ const main = async (): Promise<void> => {
     ["GET B exports csv", () => api("GET", `/audits/${auditB}/exports/csv?report=all`, { session: oaA }), [404]],
     ["POST B exports pdf", () => api("POST", `/audits/${auditB}/exports/pdf`, { session: oaA }), [404]],
     ["GET B results/all", () => api("GET", `/audits/${auditB}/results/all`, { session: oaA }), [404]],
+    [
+      "PUT B audit (edit)",
+      () => api("PUT", `/audits/${auditB}`, { session: oaA, body: { name: `ADV idor ${stamp}` } }),
+      [404],
+    ],
+    ["POST B audit archive", () => api("POST", `/audits/${auditB}/archive`, { session: oaA }), [404]],
+    ["POST B audit restore", () => api("POST", `/audits/${auditB}/restore`, { session: oaA }), [404]],
+    ["GET /orgs/B/audits?archived=1", () => api("GET", `/orgs/${orgB}/audits?archived=1`, { session: oaA }), [403]],
+    ["PUT /clients/B (rename)", () => api("PUT", `/clients/${orgB}`, { session: oaA, body: { name: "idor" } }), [403]],
+    ["POST /clients/B/archive", () => api("POST", `/clients/${orgB}/archive`, { session: oaA }), [403]],
+    ["POST /clients/B/restore", () => api("POST", `/clients/${orgB}/restore`, { session: oaA }), [403]],
   ];
   for (const [name, call, expected] of idorCases) {
     await check("E", `IDOR org_admin(A) ${name} -> ${expected.join("|")}`, async () => {
@@ -1288,8 +1307,14 @@ const main = async (): Promise<void> => {
   await check("E", "IDOR left client B unchanged (users, roles, assessment)", async () => {
     const after = await api("GET", `/orgs/${orgB}/users`, { session: adminSession });
     if (JSON.stringify(after.json) !== JSON.stringify(bUsersBefore.json)) fail("client B user list/roles changed");
-    const req = requirementOf(await getWorkspace(auditB), bReqCode);
+    const wsBAfter = await getWorkspace(auditB);
+    const req = requirementOf(wsBAfter, bReqCode);
     if (req.commentText === "idor") fail("B assessment was written");
+    if (wsBAfter.audit.name !== `ADV B audit ${stamp}`) fail(`B audit was renamed to ${wsBAfter.audit.name}`);
+    const clients = await api("GET", "/clients", { session: adminSession });
+    if (!clients.json.some((c: { id: number; name: string }) => c.id === orgB && c.name === `ADV B ${stamp}`)) {
+      fail("client B was renamed or archived");
+    }
   });
 
   await check("E", "takeover: org_admin(A) PUT roles on an unassigned user -> 404, not attached to A", async () => {
@@ -1582,7 +1607,8 @@ const main = async (): Promise<void> => {
       if (Number(res.json?.userId) !== userIds.A.lead_auditor) fail(`reset body: ${describe(res)}`);
       expectStatus(await api("GET", "/me", { session: sessions.lead_auditor }), 401, "target session after the reset");
       expectOk(await api("GET", "/me", { session: oaA }), "the resetting admin keeps their session");
-      await login(emailFor("a.lead_auditor"), emojiPassword);
+      // The reset ended the old session; keep the new one so later checks still act as lead_auditor.
+      sessions.lead_auditor = await login(emailFor("a.lead_auditor"), emojiPassword);
     },
   );
 
@@ -1599,10 +1625,6 @@ const main = async (): Promise<void> => {
     const shapes = [shape(bMember), shape(caseVariant), shape(sysAdmin)];
     if (new Set(shapes).size !== 1) fail(`responses differ: ${shapes.join(" | ")}`);
     if (bMember.status < 400) fail(`conflict was accepted: ${shapes[0]}`);
-  });
-
-  await check("E", "creating an audit in an archived client -> 4xx", async () => {
-    skip("no API endpoint archives a client (organizations.archived_UTC is not reachable)");
   });
 
   const cacheTargets: Array<[string, string]> = [
@@ -1634,6 +1656,416 @@ const main = async (): Promise<void> => {
     if (pdfForE.status !== 201) fail(`pdf export failed: ${describe(pdfForE)}`);
     const cc = pdfForE.headers.get("cache-control") ?? "";
     if (!cc.includes("no-store")) fail(`cache-control is ${JSON.stringify(cc)}`);
+  });
+
+  // ================================================================ audit and client edit / archive / restore
+  // Edit, archive and restore of an audit need lead_auditor (the roles that may change status); clients are system
+  // admin only. Writes to an archived audit, or to any audit of an archived client, answer 404.
+  const auditEdit = await createAudit(orgA, `ADV edit ${stamp}`);
+  const auditEditOther = await createAudit(orgA, `ADV edit other ${stamp}`);
+  const auditArch = await createAudit(orgA, `ADV archive ${stamp}`);
+  await setStatus(auditArch, "in_progress");
+  const archReq = allRequirements(await getWorkspace(auditArch))[0];
+  const eventTypes = async (auditId: number): Promise<string[]> =>
+    (await getWorkspace(auditId)).auditEvents.map((e) => e.event_type);
+
+  for (const role of ["viewer", "auditor"] as const) {
+    await check("B", `${role} PUT /audits/:id (edit) -> 403`, async () => {
+      const res = await api("PUT", `/audits/${auditEdit}`, { session: sessions[role], body: { name: `x ${stamp}` } });
+      expectStatus(res, 403, "edit");
+    });
+    await check("B", `${role} POST /audits/:id/archive -> 403`, async () => {
+      expectStatus(await api("POST", `/audits/${auditEdit}/archive`, { session: sessions[role] }), 403, "archive");
+    });
+    await check("B", `${role} GET /orgs/:id/audits?archived=1 -> 403`, async () => {
+      expectStatus(await api("GET", `/orgs/${orgA}/audits?archived=1`, { session: sessions[role] }), 403, "list");
+    });
+    await check("B", `${role} PUT /clients/:id, archive, restore, list archived -> 403`, async () => {
+      const session = sessions[role];
+      expectStatus(await api("PUT", `/clients/${orgA}`, { session, body: { name: `x ${stamp}` } }), 403, "rename");
+      expectStatus(await api("POST", `/clients/${orgA}/archive`, { session }), 403, "archive");
+      expectStatus(await api("POST", `/clients/${orgA}/restore`, { session }), 403, "restore");
+      expectStatus(await api("GET", "/clients?archived=1", { session }), 403, "list archived");
+    });
+  }
+  for (const role of ["lead_auditor", "org_admin"] as const) {
+    await check("B", `${role} PUT /clients/:id (own client), archive, restore -> 403 (system admin only)`, async () => {
+      const session = sessions[role];
+      expectStatus(await api("PUT", `/clients/${orgA}`, { session, body: { name: `x ${stamp}` } }), 403, "rename");
+      expectStatus(await api("POST", `/clients/${orgA}/archive`, { session }), 403, "archive");
+      expectStatus(await api("POST", `/clients/${orgA}/restore`, { session }), 403, "restore");
+      expectStatus(await api("GET", "/clients?archived=1", { session }), 403, "list archived");
+    });
+  }
+
+  await check("B", "lead_auditor edits name and date -> 200, stored and logged", async () => {
+    const res = await api("PUT", `/audits/${auditEdit}`, {
+      session: sessions.lead_auditor,
+      body: { name: `  ADV edited ${stamp}  `, auditDate: "2026-07-01" },
+    });
+    expectOk(res, "edit");
+    if (res.json?.name !== `ADV edited ${stamp}` || res.json?.auditDate !== "2026-07-01") {
+      fail(`response ${describe(res)}`);
+    }
+    const ws = await getWorkspace(auditEdit);
+    if (ws.audit.name !== `ADV edited ${stamp}`) fail(`stored name ${ws.audit.name}`);
+    if (!String(ws.audit.audit_date_UTC).startsWith("2026-07-01")) fail(`stored date ${ws.audit.audit_date_UTC}`);
+    if (!ws.auditEvents.some((e) => e.event_type === "audit_updated")) fail("no audit_updated event");
+  });
+  await check("B", "org_admin edits only the date -> 200, name kept", async () => {
+    const res = await api("PUT", `/audits/${auditEdit}`, {
+      session: sessions.org_admin,
+      body: { auditDate: "2026-07-02" },
+    });
+    expectOk(res, "edit date");
+    if (res.json?.name !== `ADV edited ${stamp}`) fail(`name changed: ${describe(res)}`);
+  });
+  await check("A", "edit with no field, a bad date or a 256-char name -> 400", async () => {
+    const bodies: unknown[] = [{}, { auditDate: "2026-02-30" }, { name: "x".repeat(256) }, { name: " " }];
+    for (const body of bodies) {
+      const res = await api("PUT", `/audits/${auditEdit}`, { session: adminSession, body });
+      expectNoLeak(res, "edit");
+      expectStatus(res, 400, `edit ${JSON.stringify(body).slice(0, 40)}`);
+    }
+  });
+  await check("D", "rename onto another active audit's name -> 409, nothing changed", async () => {
+    const res = await api("PUT", `/audits/${auditEdit}`, {
+      session: sessions.lead_auditor,
+      body: { name: `ADV edit other ${stamp}`, auditDate: "2026-08-08" },
+    });
+    expectStatus(res, 409, "duplicate rename");
+    if ((await getWorkspace(auditEditOther)).audit.name !== `ADV edit other ${stamp}`) fail("other audit changed");
+    const ws = await getWorkspace(auditEdit);
+    if (ws.audit.name !== `ADV edited ${stamp}` || !String(ws.audit.audit_date_UTC).startsWith("2026-07-02")) {
+      fail(`audit changed to ${ws.audit.name} ${ws.audit.audit_date_UTC}`);
+    }
+  });
+  await check(
+    "D",
+    "completed audit: auditor edit -> 403, lead_auditor edit -> 200 (lead roles may write)",
+    async () => {
+      expectStatus(
+        await api("PUT", `/audits/${auditDone}`, { session: sessions.auditor, body: { auditDate: "2026-06-16" } }),
+        403,
+        "auditor on completed",
+      );
+      const lead = await api("PUT", `/audits/${auditDone}`, {
+        session: sessions.lead_auditor,
+        body: { auditDate: "2026-06-16" },
+      });
+      expectOk(lead, "lead on completed");
+      const back = await api("PUT", `/audits/${auditDone}`, {
+        session: sessions.lead_auditor,
+        body: { auditDate: "2026-06-15" },
+      });
+      expectOk(back, "lead revert");
+      if ((await getWorkspace(auditDone)).audit.status !== "completed") fail("edit changed the status");
+    },
+  );
+  await check("E", "outsider (client B) edit / archive / restore an audit of A -> 404", async () => {
+    const session = sessions.outsider;
+    expectStatus(await api("PUT", `/audits/${auditEdit}`, { session, body: { name: `x ${stamp}` } }), 404, "edit");
+    expectStatus(await api("POST", `/audits/${auditEdit}/archive`, { session }), 404, "archive");
+    expectStatus(await api("POST", `/audits/${auditEdit}/restore`, { session }), 404, "restore");
+  });
+
+  let archivedOk = false;
+  await check("D", "lead_auditor archives an audit -> 200, gone from list, reads and exports", async () => {
+    const res = await api("POST", `/audits/${auditArch}/archive`, { session: sessions.lead_auditor });
+    expectOk(res, "archive");
+    archivedOk = true;
+    const list = await api("GET", `/orgs/${orgA}/audits`, { session: sessions.viewer });
+    if (list.json.some((a: { id: number }) => a.id === auditArch)) fail("archived audit still listed");
+    const archivedList = await api("GET", `/orgs/${orgA}/audits?archived=1`, { session: sessions.lead_auditor });
+    expectOk(archivedList, "archived list");
+    const row = archivedList.json.find((a: { id: number }) => a.id === auditArch);
+    if (!row?.archived_UTC) fail("archived audit missing from archived=1 list");
+    if (archivedList.json.some((a: { archived_UTC: string | null }) => !a.archived_UTC)) fail("active audit listed");
+    for (const path of [
+      `/audits/${auditArch}/workspace`,
+      `/audits/${auditArch}/details`,
+      `/audits/${auditArch}/conclusion`,
+      `/audits/${auditArch}/results/all`,
+      `/audits/${auditArch}/exports`,
+      `/audits/${auditArch}/exports/csv?report=all`,
+      `/assessments/${archReq.assessmentId}/history`,
+    ]) {
+      expectStatus(await api("GET", path, { session: adminSession }), 404, path.replace(/\d+/g, ":id"));
+    }
+  });
+  await check("A", "GET /orgs/:id/audits?archived=yes and /clients?archived=2 -> 400", async () => {
+    expectStatus(await api("GET", `/orgs/${orgA}/audits?archived=yes`, { session: adminSession }), 400, "audits");
+    expectStatus(await api("GET", "/clients?archived=2", { session: adminSession }), 400, "clients");
+  });
+
+  const writesTo = (
+    auditId: number,
+    assessmentId: number,
+    reqCode: string,
+  ): Array<[string, () => Promise<ApiResponse>]> => [
+    [
+      "PUT /audits/:id",
+      () => api("PUT", `/audits/${auditId}`, { session: adminSession, body: { name: `w ${stamp}` } }),
+    ],
+    ["POST archive", () => api("POST", `/audits/${auditId}/archive`, { session: adminSession })],
+    [
+      "PUT status",
+      () => api("PUT", `/audits/${auditId}/status`, { session: adminSession, body: { status: "completed" } }),
+    ],
+    [
+      "PUT assessments",
+      () =>
+        api("PUT", `/audits/${auditId}/assessments`, {
+          session: adminSession,
+          body: { items: [{ requirementCode: reqCode, scoreLabel: "1", commentText: "archived write" }] },
+        }),
+    ],
+    [
+      "PUT scope-targets",
+      () =>
+        api("PUT", `/audits/${auditId}/scope-targets`, {
+          session: adminSession,
+          body: { items: [{ processCode: processCodes[0], certGoalLevel: 2, scopeCode: "IN_SCOPE" }] },
+        }),
+    ],
+    [
+      "PUT details",
+      () =>
+        api("PUT", `/audits/${auditId}/details`, {
+          session: adminSession,
+          body: { items: [{ fieldKey: detailKey, responseText: "archived write" }] },
+        }),
+    ],
+    [
+      "PUT conclusion",
+      () => api("PUT", `/audits/${auditId}/conclusion`, { session: adminSession, body: { conclusionText: "x" } }),
+    ],
+    [
+      "POST note",
+      () => api("POST", `/assessments/${assessmentId}/notes`, { session: adminSession, body: { noteText: "x" } }),
+    ],
+    ["POST assessment archive", () => api("POST", `/assessments/${assessmentId}/archive`, { session: adminSession })],
+    ["POST assessment restore", () => api("POST", `/assessments/${assessmentId}/restore`, { session: adminSession })],
+    ["POST pdf export", () => api("POST", `/audits/${auditId}/exports/pdf`, { session: adminSession })],
+  ];
+  for (const [name, call] of writesTo(auditArch, archReq.assessmentId, archReq.requirementCode)) {
+    await check("D", `write to an archived audit: ${name} -> 404`, async () => {
+      if (!archivedOk) fail("the archive case failed");
+      const res = await call();
+      expectNoLeak(res, name);
+      expectStatus(res, 404, name);
+    });
+  }
+
+  await check("B", "auditor restore of an archived audit -> 403; viewer of B -> 404", async () => {
+    expectStatus(await api("POST", `/audits/${auditArch}/restore`, { session: sessions.auditor }), 403, "auditor");
+    expectStatus(await api("POST", `/audits/${auditArch}/restore`, { session: sessions.outsider }), 404, "outsider");
+  });
+  await check("D", "restore onto a name now used by an active audit -> 409, then restore round-trip", async () => {
+    if (!archivedOk) fail("the archive case failed");
+    const clash = await createAudit(orgA, `ADV archive ${stamp}`);
+    expectStatus(
+      await api("POST", `/audits/${auditArch}/restore`, { session: sessions.lead_auditor }),
+      409,
+      "restore onto clash",
+    );
+    expectOk(await api("POST", `/audits/${clash}/archive`, { session: sessions.lead_auditor }), "archive clash");
+    expectOk(await api("POST", `/audits/${auditArch}/restore`, { session: sessions.org_admin }), "restore");
+    const ws = await getWorkspace(auditArch);
+    if (ws.audit.status !== "in_progress") fail(`restored with status ${ws.audit.status}`);
+    const r = requirementOf(ws, archReq.requirementCode);
+    if (r.commentText === "archived write") fail("a write to the archived audit was stored");
+    const types = await eventTypes(auditArch);
+    if (!types.includes("audit_archived") || !types.includes("audit_restored")) fail(`events ${types.join(",")}`);
+    expectStatus(
+      await api("POST", `/audits/${auditArch}/restore`, { session: sessions.lead_auditor }),
+      409,
+      "restore of an active audit",
+    );
+  });
+
+  // Clients. Client D holds one audit and one member, so archiving it never affects the other cases.
+  const orgD = await createClient(`ADV D ${stamp}`);
+  const auditD = await createAudit(orgD, `ADV D audit ${stamp}`);
+  const dReq = allRequirements(await getWorkspace(auditD))[0];
+  await createUser(orgD, "d.lead_auditor", ["lead_auditor"]);
+  const dSession = await login(emailFor("d.lead_auditor"), USER_PASSWORD);
+  // U is a second member of D, moved to client E while D is archived (D's lead stays for the restore round-trip).
+  const dMover = await createUser(orgD, "d.mover", ["auditor"]);
+  const orgE = await createClient(`ADV E ${stamp}`);
+
+  await check("D", "system admin renames a client -> 200; onto another client's name -> 409", async () => {
+    const res = await api("PUT", `/clients/${orgD}`, {
+      session: adminSession,
+      body: { name: ` ADV D renamed ${stamp} ` },
+    });
+    expectOk(res, "rename");
+    if (res.json?.name !== `ADV D renamed ${stamp}`) fail(`response ${describe(res)}`);
+    const clash = await api("PUT", `/clients/${orgD}`, { session: adminSession, body: { name: `ADV A ${stamp}` } });
+    expectStatus(clash, 409, "duplicate rename");
+    expectStatus(await api("PUT", `/clients/${orgD}`, { session: adminSession, body: { name: "" } }), 400, "empty");
+    expectStatus(
+      await api("PUT", "/clients/999999999", { session: adminSession, body: { name: `ADV none ${stamp}` } }),
+      404,
+      "missing client",
+    );
+  });
+
+  let clientArchived = false;
+  await check("D", "system admin archives client D -> 200; listed only with archived=1", async () => {
+    expectOk(await api("GET", `/audits/${auditD}/workspace`, { session: dSession }), "member read before archive");
+    expectOk(await api("POST", `/clients/${orgD}/archive`, { session: adminSession }), "archive");
+    clientArchived = true;
+    const active = await api("GET", "/clients", { session: adminSession });
+    if (active.json.some((c: { id: number }) => c.id === orgD)) fail("archived client still listed");
+    const archived = await api("GET", "/clients?archived=1", { session: adminSession });
+    expectOk(archived, "archived list");
+    if (!archived.json.some((c: { id: number; archived_UTC: string }) => c.id === orgD && c.archived_UTC)) {
+      fail("archived client missing from archived=1 list");
+    }
+    expectStatus(await api("POST", `/clients/${orgD}/archive`, { session: adminSession }), 404, "archive again");
+    expectStatus(
+      await api("PUT", `/clients/${orgD}`, { session: adminSession, body: { name: `ADV D x ${stamp}` } }),
+      404,
+      "rename archived",
+    );
+  });
+  await check("E", "archived client: its member loses access, keeps the account", async () => {
+    if (!clientArchived) fail("the archive case failed");
+    const me = await api("GET", "/me", { session: dSession });
+    expectOk(me, "member /me");
+    if (Object.keys(me.json?.orgRoles ?? {}).includes(String(orgD))) fail("member still has roles in client D");
+    const clients = await api("GET", "/clients", { session: dSession });
+    if (clients.json.some((c: { id: number }) => c.id === orgD)) fail("member still sees client D");
+    expectStatus(await api("GET", `/audits/${auditD}/workspace`, { session: dSession }), 404, "member workspace");
+    expectStatus(await api("GET", `/orgs/${orgD}/audits`, { session: dSession }), 403, "member audit list");
+  });
+  await check("E", "archived client: its audits are unreachable even for a system admin", async () => {
+    if (!clientArchived) fail("the archive case failed");
+    for (const path of [
+      `/audits/${auditD}/workspace`,
+      `/audits/${auditD}/details`,
+      `/audits/${auditD}/results/all`,
+      `/audits/${auditD}/exports/csv?report=all`,
+      `/assessments/${dReq.assessmentId}/history`,
+      `/orgs/${orgD}/audits`,
+      `/orgs/${orgD}/audits?archived=1`,
+      `/orgs/${orgD}/trends`,
+      `/orgs/${orgD}/exports/csv?report=trends`,
+    ]) {
+      expectStatus(await api("GET", path, { session: adminSession }), 404, path.replace(/\d+/g, ":id"));
+    }
+  });
+  for (const [name, call] of writesTo(auditD, dReq.assessmentId, dReq.requirementCode)) {
+    await check("D", `write to an audit of an archived client: ${name} -> 404`, async () => {
+      if (!clientArchived) fail("the archive case failed");
+      const res = await call();
+      expectNoLeak(res, name);
+      expectStatus(res, 404, name);
+    });
+  }
+  // Memberships in an archived client still count for the one-client rule (restoring it must not leave a user in
+  // two clients), so its members stay stuck until a system admin clears their roles there.
+  const attachMoverToE = () =>
+    api("POST", `/orgs/${orgE}/users`, {
+      session: adminSession,
+      body: { email: emailFor("d.mover"), password: USER_PASSWORD, displayName: "Adv d.mover", roles: ["viewer"] },
+    });
+  await check("E", "member of an archived client cannot be attached to another client -> 409", async () => {
+    if (!clientArchived) fail("the archive case failed");
+    expectStatus(await attachMoverToE(), 409, "POST /orgs/E/users");
+    expectStatus(
+      await api("PUT", `/orgs/${orgE}/users/${dMover}/roles`, { session: adminSession, body: { roles: ["viewer"] } }),
+      409,
+      "PUT roles on E",
+    );
+  });
+  await check(
+    "E",
+    "archived client: non-system-admins cannot list or clear its users (no role there -> 403)",
+    async () => {
+      if (!clientArchived) fail("the archive case failed");
+      for (const [who, session] of [
+        ["org_admin(A)", sessions.org_admin],
+        ["D's own lead", dSession],
+      ] as const) {
+        const list = await api("GET", `/orgs/${orgD}/users`, { session });
+        expectNoLeak(list, `${who} list`);
+        expectStatus(list, 403, `${who} GET users`);
+        const clear = await api("PUT", `/orgs/${orgD}/users/${dMover}/roles`, { session, body: { roles: [] } });
+        expectStatus(clear, 403, `${who} clear roles`);
+      }
+    },
+  );
+  await check("D", "archived client: system admin non-empty roles PUT and password reset -> 404", async () => {
+    if (!clientArchived) fail("the archive case failed");
+    expectStatus(
+      await api("PUT", `/orgs/${orgD}/users/${dMover}/roles`, { session: adminSession, body: { roles: ["viewer"] } }),
+      404,
+      "non-empty roles",
+    );
+    expectStatus(
+      await api("PUT", `/orgs/${orgD}/users/${dMover}/password`, {
+        session: adminSession,
+        body: { newPassword: `Adv-${stamp}-reset!` },
+      }),
+      404,
+      "password reset",
+    );
+    expectStatus(
+      await api("PUT", `/orgs/999999999/users/${dMover}/roles`, { session: adminSession, body: { roles: [] } }),
+      404,
+      "clear on a missing client",
+    );
+  });
+  await check("D", "system admin lists an archived client's users, clears U, then attaches U to client E", async () => {
+    if (!clientArchived) fail("the archive case failed");
+    const list = await api("GET", `/orgs/${orgD}/users`, { session: adminSession });
+    expectOk(list, "list archived client users");
+    const row = (list.json as Array<{ id: number; roles: string[]; can_reset_password: boolean }>).find(
+      (u) => u.id === dMover,
+    );
+    if (!row?.roles.includes("auditor")) fail(`U missing from the list: ${describe(list)}`);
+    if (row?.can_reset_password) fail("password reset offered in an archived client");
+    const cleared = await api("PUT", `/orgs/${orgD}/users/${dMover}/roles`, {
+      session: adminSession,
+      body: { roles: [] },
+    });
+    expectOk(cleared, "clear roles");
+    if (cleared.json?.archivedInOrg !== true) fail(`clear body: ${describe(cleared)}`);
+    expectOk(await attachMoverToE(), "attach U to E");
+    const eUsers = await api("GET", `/orgs/${orgE}/users`, { session: adminSession });
+    const inE = (eUsers.json as Array<{ id: number; roles: string[] }>).find((u) => u.id === dMover);
+    if (!inE?.roles.includes("viewer")) fail(`U not in E: ${describe(eUsers)}`);
+  });
+  await check("D", "audit restore in an archived client -> 404", async () => {
+    if (!clientArchived) fail("the archive case failed");
+    expectStatus(await api("POST", `/audits/${auditD}/restore`, { session: adminSession }), 404, "restore");
+  });
+  await check("E", "creating an audit in an archived client -> 4xx", async () => {
+    if (!clientArchived) fail("the archive case failed");
+    const res = await api("POST", `/orgs/${orgD}/audits`, {
+      session: adminSession,
+      body: { name: `ADV in archived ${stamp}`, auditDate: "2026-06-15" },
+    });
+    expectStatus(res, [404, 409], "create in archived client");
+  });
+  await check("D", "client restore onto a taken name -> 409, then restore round-trip", async () => {
+    if (!clientArchived) fail("the archive case failed");
+    const clash = await createClient(`ADV D renamed ${stamp}`);
+    expectStatus(await api("POST", `/clients/${orgD}/restore`, { session: adminSession }), 409, "restore onto clash");
+    expectOk(await api("POST", `/clients/${clash}/archive`, { session: adminSession }), "archive clash");
+    expectOk(await api("POST", `/clients/${orgD}/restore`, { session: adminSession }), "restore");
+    expectStatus(await api("POST", `/clients/${orgD}/restore`, { session: adminSession }), 409, "restore again");
+    expectStatus(await api("POST", "/clients/999999999/restore", { session: adminSession }), 404, "missing client");
+    expectOk(await api("GET", `/audits/${auditD}/workspace`, { session: dSession }), "member regains access");
+    const dUsers = await api("GET", `/orgs/${orgD}/users`, { session: adminSession });
+    const mover = (dUsers.json as Array<{ id: number; roles: string[] }>).find((u) => u.id === dMover);
+    if (mover?.roles.length) fail("the moved user got D's roles back on restore");
+    expectOk(
+      await api("PUT", `/audits/${auditD}`, { session: dSession, body: { auditDate: "2026-06-16" } }),
+      "member write after restore",
+    );
   });
 
   // ================================================================ F. resource abuse (last)

@@ -15,6 +15,7 @@ How Audit FitSM authenticates browsers, protects writes, authorizes org roles, l
 - [CSRF protection](#csrf-protection)
 - [Authorization](#authorization)
   - [Existence oracles](#existence-oracles)
+  - [Archived clients and audits](#archived-clients-and-audits)
 - [Rate limits](#rate-limits)
 - [Validation and errors](#validation-and-errors)
   - [Request limits and strict input](#request-limits-and-strict-input)
@@ -108,12 +109,29 @@ Each request checks the JWT's token version against `users.token_version`, then 
 - The `system_admin` role cannot be assigned through org endpoints, and an org admin cannot reset or demote a system admin.
 - Admin password resets follow the rule in [Password change and reset](#password-change-and-reset); no one can reset a system administrator's password through the API.
 - Completed audits are read-only for roles below lead auditor.
+- Roles held in an archived client are dropped when the roles are loaded (session check, login, `/me`), except `system_admin`, so archiving a client cannot lock out the system administrators.
 
 [↑ Back to TOC](#table-of-contents)
 
 ### Existence oracles
 
 A caller with no role in the org that owns an audit, assessment or export gets `404`, exactly as for a missing record. The user endpoints work the same way: the roles `PUT` and the admin password reset answer `404 {"error":"Not found"}` both for a missing user and for a user without a membership in that org, so they cannot be used to probe user IDs. `POST /orgs/:orgId/users` answers the same `409` for every account that cannot be added, so it does not reveal whether an email is registered elsewhere.
+
+Archived audits and audits of an archived client answer `404` to every role, the same as a missing audit. Restoring an audit looks up the archived row, but a caller with no role in its client still gets `404`.
+
+[↑ Back to TOC](#table-of-contents)
+
+### Archived clients and audits
+
+Archiving sets `archived_UTC` and keeps every row, so a restore brings everything back as it was.
+
+- **Audits.** `POST /audits/:auditId/archive` and `/restore` need lead auditor (or org admin, or system admin) in the audit's client. An archived audit is gone from the audit list, the workspace, notes, history, exports and trends, and every write to it returns `404`. Its status is kept. Lead auditors list archived audits with `GET /orgs/:orgId/audits?archived=1` and restore from there. Archive, restore and name/date edits are recorded in the audit's activity log (`audit_archived`, `audit_restored`, `audit_updated`).
+- **Clients.** Rename (`PUT /clients/:orgId`), archive and restore are system-admin only. An archived client's audits become unreachable through every route, its users keep their accounts but lose the roles they hold through it, and its org-scoped routes return `404`. Restoring the client gives the roles and audits back. Only a system admin lists archived clients (`GET /clients?archived=1`).
+- **Why rename is system-admin only.** Client names are unique among active clients, so a rename onto a taken name returns `409`. If org admins could rename their own client, that `409` would tell them which names other tenants use. Clients are also created only by system admins, and their names appear in reports.
+- **Races.** Every audit write locks the audit row and takes a shared lock on its client row. Client archive takes an exclusive lock on the client row, so it waits for writes in flight, and a write that starts after it sees the archived client and returns `404`.
+- **Moving members out of an archived client.** Memberships in an archived client still count for the one-client rule, so a restore can never leave a user in two clients. Its members therefore cannot be added to another client (`409`) until their roles there are cleared. For that, and only that, a system admin may still call `GET /orgs/:orgId/users` and `PUT /orgs/:orgId/users/:userId/roles` with an empty `roles` array on the archived client. Any other request on an archived client, including a non-empty roles `PUT` or a password reset, returns `404` even for a system admin. Other callers hold no role in an archived client and get `403`. Each clear writes a `[security] <ISO 8601> archived_client_roles_cleared` line with the actor, the target user, the client and the number of roles cleared.
+- **Name clashes.** A restore onto a name that an active client or audit now uses returns `409`; rename the other one first.
+- **Security log.** Client rename, archive and restore write `[security] <ISO 8601> client_renamed|client_archived|client_restored` lines with the actor's user ID and the client ID.
 
 [↑ Back to TOC](#table-of-contents)
 

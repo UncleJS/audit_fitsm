@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 UncleJS
 import type { AppBase } from "../app-base";
+import { type AuditFields, auditFieldChange, parseArchivedFlag } from "../archive-logic";
 import type { Queryable, RowDataPacket } from "../support";
 import {
+  activeOrgExists,
   affectedRowsOf,
   allowedStatusTransitions,
   assessmentNoteSchema,
@@ -23,6 +25,7 @@ import {
   recordAuditEvent,
   scopeTargetsSchema,
   unauthorized,
+  updateAuditSchema,
   updateStatusSchema,
   withTransaction,
 } from "../support";
@@ -56,6 +59,7 @@ const insertAssessmentEvent = async (
 };
 
 const AUDIT_LOCKED_MESSAGE = "Audit is completed and locked for non-lead roles";
+const DUPLICATE_AUDIT_NAME_MESSAGE = "An audit with this name already exists for this client";
 
 // Raised inside a write transaction when the locked audit row no longer permits the write.
 class AuditWriteRejected extends Error {
@@ -68,17 +72,21 @@ class AuditWriteRejected extends Error {
 }
 
 // Locks the audit row for the rest of the transaction, so status transitions (which lock the same row)
-// serialize with in-flight writes. Re-validates the lock state the early canAccessAudit check saw.
+// serialize with in-flight writes. Re-validates the lock state the early canAccessAudit check saw. The client row
+// is share-locked too: an archived client's audits take no writes, and the client cannot be archived mid-write.
 const lockAuditForWrite = async (
   conn: Queryable,
   auditId: number,
   options: { canWriteCompleted: boolean; requiredStatus?: string; requiredStatusMessage?: string },
 ): Promise<string> => {
   const [rows] = await conn.query<RowDataPacket[]>(
-    "SELECT status FROM audits WHERE id = ? AND archived_UTC IS NULL FOR UPDATE",
+    "SELECT status, org_id FROM audits WHERE id = ? AND archived_UTC IS NULL FOR UPDATE",
     [auditId],
   );
   if (!rows.length) throw new AuditWriteRejected(404, "Audit not found");
+  if (!(await activeOrgExists(Number(rows[0].org_id), conn, "share"))) {
+    throw new AuditWriteRejected(404, "Audit not found");
+  }
   const status = String(rows[0].status);
   if (status === "completed" && !options.canWriteCompleted) {
     throw new AuditWriteRejected(409, AUDIT_LOCKED_MESSAGE);
@@ -148,19 +156,34 @@ const maxVersionsBy = (rows: RowDataPacket[], keyColumn: string): Map<number, nu
 
 export const registerAuditRoutes = (app: AppBase): AppBase =>
   app
-    .get("/orgs/:orgId/audits", async ({ auth, params, set }) => {
+    .get("/orgs/:orgId/audits", async ({ auth, params, query, set }) => {
       const orgId = Number(params.orgId);
       if (!auth) {
         set.status = 401;
         return unauthorized;
       }
-      if (!hasOrgRole(auth, orgId, "viewer")) {
+      const archived = parseArchivedFlag(query?.archived);
+      if (archived === null) {
+        set.status = 400;
+        return { error: "Invalid query parameter", details: { archived: ["Use 0 or 1"] } };
+      }
+      // Archived audits are listed only to the roles that may restore them.
+      if (!hasOrgRole(auth, orgId, archived ? "lead_auditor" : "viewer")) {
         set.status = 403;
         return forbidden;
       }
+      if (!(await activeOrgExists(orgId))) {
+        set.status = 404;
+        return notFound;
+      }
 
       const [rows] = await db.query<RowDataPacket[]>(
-        `SELECT id, org_id, name, status, audit_date_UTC, created_UTC, updated_UTC
+        archived
+          ? `SELECT id, org_id, name, status, audit_date_UTC, created_UTC, updated_UTC, archived_UTC
+       FROM audits
+       WHERE org_id = ? AND archived_UTC IS NOT NULL
+       ORDER BY archived_UTC DESC, id DESC`
+          : `SELECT id, org_id, name, status, audit_date_UTC, created_UTC, updated_UTC
        FROM audits
        WHERE org_id = ? AND archived_UTC IS NULL
        ORDER BY audit_date_UTC DESC, id DESC`,
@@ -246,7 +269,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         }
         if (isDuplicateKeyError(error)) {
           set.status = 409;
-          return { error: "An audit with this name already exists for this client" };
+          return { error: DUPLICATE_AUDIT_NAME_MESSAGE };
         }
         throw error;
       }
@@ -290,13 +313,15 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
 
       const completedAt = payload.status === "completed" ? "UTC_TIMESTAMP(3)" : "NULL";
 
-      // Compare-and-set on the status we validated against: a concurrent transition makes this a no-op (409).
-      const changed = await withTransaction(async (conn) => {
-        const [lockedRows] = await conn.query<RowDataPacket[]>(
-          "SELECT status FROM audits WHERE id = ? AND archived_UTC IS NULL FOR UPDATE",
-          [auditId],
-        );
-        if (!lockedRows.length || String(lockedRows[0].status) !== String(access.status)) return false;
+      // Compare-and-set on the status we validated against: a concurrent transition makes this a no-op (409). An
+      // audit archived (or a client archived) since the access check is gone: 404, like every other write.
+      const concurrentMessage = "Audit status was changed concurrently; reload and try again";
+      const statusWrite = await runAuditWrite(set, async (conn) => {
+        await lockAuditForWrite(conn, auditId, {
+          canWriteCompleted: true,
+          requiredStatus: String(access.status),
+          requiredStatusMessage: concurrentMessage,
+        });
 
         const [updateResult] = await conn.execute(
           `UPDATE audits
@@ -304,7 +329,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
          WHERE id = ? AND archived_UTC IS NULL AND status = ?`,
           [payload.status, auth.sub, auditId, String(access.status)],
         );
-        if (affectedRowsOf(updateResult) === 0) return false;
+        if (affectedRowsOf(updateResult) === 0) throw new AuditWriteRejected(409, concurrentMessage);
 
         await recordAuditEvent(
           auditId,
@@ -316,15 +341,182 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
           null,
           conn,
         );
-        return true;
       });
-
-      if (!changed) {
-        set.status = 409;
-        return { error: "Audit status was changed concurrently; reload and try again" };
-      }
+      if (!statusWrite.ok) return statusWrite.body;
 
       return { id: auditId, status: payload.status };
+    })
+    .put("/audits/:auditId", async ({ auth, params, body, set }) => {
+      const auditId = Number(params.auditId);
+
+      if (!auth) {
+        set.status = 401;
+        return unauthorized;
+      }
+      const parsed = updateAuditSchema.safeParse(body);
+      if (!parsed.success) {
+        set.status = 400;
+        return invalidPayload("audit", parsed.error);
+      }
+
+      // Same roles as a status change; a completed audit follows the normal lock (leads may still write it).
+      const access = await canAccessAudit(auth, auditId, "lead_auditor");
+      if (!access.orgId) {
+        set.status = 404;
+        return { error: "Audit not found" };
+      }
+      if (!access.allowed) {
+        set.status = 403;
+        return forbidden;
+      }
+
+      let edit: Awaited<ReturnType<typeof runAuditWrite<AuditFields>>>;
+      try {
+        edit = await runAuditWrite(set, async (conn) => {
+          // Only leads reach this point, and leads may write a completed audit.
+          await lockAuditForWrite(conn, auditId, { canWriteCompleted: true });
+          const [rows] = await conn.query<RowDataPacket[]>(
+            "SELECT name, audit_date_UTC FROM audits WHERE id = ? LIMIT 1",
+            [auditId],
+          );
+          const before: AuditFields = { name: String(rows[0].name), auditDate: String(rows[0].audit_date_UTC) };
+          const change = auditFieldChange(before, parsed.data);
+          if (!change) return before;
+
+          await conn.execute(
+            `UPDATE audits
+           SET name = ?, audit_date_UTC = ?, updated_by = ?, updated_UTC = UTC_TIMESTAMP(3)
+           WHERE id = ? AND archived_UTC IS NULL`,
+            [change.after.name, change.after.auditDate, auth.sub, auditId],
+          );
+          await recordAuditEvent(auditId, "audit_updated", auth.sub, change.old, change.new, "audit", null, conn);
+          return change.after;
+        });
+      } catch (error) {
+        if (isDuplicateKeyError(error)) {
+          set.status = 409;
+          return { error: DUPLICATE_AUDIT_NAME_MESSAGE };
+        }
+        throw error;
+      }
+      if (!edit.ok) return edit.body;
+
+      return { id: auditId, name: edit.value.name, auditDate: edit.value.auditDate };
+    })
+    .post("/audits/:auditId/archive", async ({ auth, params, set }) => {
+      const auditId = Number(params.auditId);
+
+      if (!auth) {
+        set.status = 401;
+        return unauthorized;
+      }
+      const access = await canAccessAudit(auth, auditId, "lead_auditor");
+      if (!access.orgId) {
+        set.status = 404;
+        return { error: "Audit not found" };
+      }
+      if (!access.allowed) {
+        set.status = 403;
+        return forbidden;
+      }
+
+      // Archiving only sets archived_UTC; the status is kept, so a restore brings the audit back as it was. A
+      // completed audit can be archived by the same lead roles that may still write it.
+      const archive = await runAuditWrite(set, async (conn) => {
+        await lockAuditForWrite(conn, auditId, { canWriteCompleted: true });
+        await conn.execute(
+          `UPDATE audits
+         SET archived_UTC = UTC_TIMESTAMP(3), updated_by = ?, updated_UTC = UTC_TIMESTAMP(3)
+         WHERE id = ? AND archived_UTC IS NULL`,
+          [auth.sub, auditId],
+        );
+        await recordAuditEvent(
+          auditId,
+          "audit_archived",
+          auth.sub,
+          { archived: false },
+          { archived: true },
+          "audit",
+          null,
+          conn,
+        );
+      });
+      if (!archive.ok) return archive.body;
+
+      return { id: auditId, archived: true };
+    })
+    .post("/audits/:auditId/restore", async ({ auth, params, set }) => {
+      const auditId = Number(params.auditId);
+
+      if (!auth) {
+        set.status = 401;
+        return unauthorized;
+      }
+
+      // canAccessAudit only sees active audits, so the archived row is looked up here (its client must be active).
+      const [rows] = await db.query<RowDataPacket[]>(
+        `SELECT a.org_id, a.archived_UTC
+       FROM audits a
+       JOIN organizations o ON o.id = a.org_id AND o.archived_UTC IS NULL
+       WHERE a.id = ?
+       LIMIT 1`,
+        [auditId],
+      );
+      const orgId = rows.length ? Number(rows[0].org_id) : 0;
+      // Non-members get the same 404 as for a missing audit (no cross-client ID oracle).
+      if (!rows.length || !hasOrgRole(auth, orgId, "viewer")) {
+        set.status = 404;
+        return { error: "Audit not found" };
+      }
+      if (!hasOrgRole(auth, orgId, "lead_auditor")) {
+        set.status = 403;
+        return forbidden;
+      }
+      if (rows[0].archived_UTC === null) {
+        set.status = 409;
+        return { error: "Audit is already active" };
+      }
+
+      let restore: Awaited<ReturnType<typeof runAuditWrite<void>>>;
+      try {
+        restore = await runAuditWrite(set, async (conn) => {
+          const [locked] = await conn.query<RowDataPacket[]>(
+            "SELECT archived_UTC FROM audits WHERE id = ? FOR UPDATE",
+            [auditId],
+          );
+          if (!locked.length || !(await activeOrgExists(orgId, conn, "share"))) {
+            throw new AuditWriteRejected(404, "Audit not found");
+          }
+          if (locked[0].archived_UTC === null) throw new AuditWriteRejected(409, "Audit is already active");
+
+          // The unique active-name key rejects a restore onto a name now used by another active audit.
+          await conn.execute(
+            `UPDATE audits
+           SET archived_UTC = NULL, updated_by = ?, updated_UTC = UTC_TIMESTAMP(3)
+           WHERE id = ? AND archived_UTC IS NOT NULL`,
+            [auth.sub, auditId],
+          );
+          await recordAuditEvent(
+            auditId,
+            "audit_restored",
+            auth.sub,
+            { archived: true },
+            { archived: false },
+            "audit",
+            null,
+            conn,
+          );
+        });
+      } catch (error) {
+        if (isDuplicateKeyError(error)) {
+          set.status = 409;
+          return { error: DUPLICATE_AUDIT_NAME_MESSAGE };
+        }
+        throw error;
+      }
+      if (!restore.ok) return restore.body;
+
+      return { id: auditId, archived: false };
     })
     .put("/audits/:auditId/scope-targets", async ({ auth, params, body, set }) => {
       const auditId = Number(params.auditId);
@@ -752,6 +944,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         `SELECT aa.id, a.id AS audit_id, a.org_id, a.status AS audit_status
        FROM audit_assessments aa
        JOIN audits a ON a.id = aa.audit_id AND a.archived_UTC IS NULL
+       JOIN organizations o ON o.id = a.org_id AND o.archived_UTC IS NULL
        WHERE aa.id = ? AND aa.archived_UTC IS NULL
        LIMIT 1`,
         [assessmentId],
@@ -1397,6 +1590,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         `SELECT aa.id, a.org_id
        FROM audit_assessments aa
        JOIN audits a ON a.id = aa.audit_id AND a.archived_UTC IS NULL
+       JOIN organizations o ON o.id = a.org_id AND o.archived_UTC IS NULL
        WHERE aa.id = ? AND aa.archived_UTC IS NULL
        LIMIT 1`,
         [assessmentId],
@@ -1443,6 +1637,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         `SELECT aa.id, aa.audit_id, a.org_id, aa.archived_UTC
        FROM audit_assessments aa
        JOIN audits a ON a.id = aa.audit_id AND a.archived_UTC IS NULL
+       JOIN organizations o ON o.id = a.org_id AND o.archived_UTC IS NULL
        WHERE aa.id = ?
        LIMIT 1`,
         [assessmentId],
@@ -1468,7 +1663,8 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         return { error: "Assessment is already archived" };
       }
 
-      const archived = await withTransaction(async (conn) => {
+      const archiveWrite = await runAuditWrite(set, async (conn) => {
+        await lockAuditForWrite(conn, Number(rows[0].audit_id), { canWriteCompleted: true });
         const [archiveResult] = await conn.execute(
           `UPDATE audit_assessments
          SET archived_UTC = UTC_TIMESTAMP(3), updated_UTC = UTC_TIMESTAMP(3), updated_by = ?,
@@ -1491,8 +1687,9 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         );
         return true;
       });
+      if (!archiveWrite.ok) return archiveWrite.body;
 
-      if (!archived) {
+      if (!archiveWrite.value) {
         set.status = 409;
         return { error: "Assessment could not be archived" };
       }
@@ -1511,6 +1708,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         `SELECT aa.id, aa.audit_id, a.org_id, aa.archived_UTC
        FROM audit_assessments aa
        JOIN audits a ON a.id = aa.audit_id AND a.archived_UTC IS NULL
+       JOIN organizations o ON o.id = a.org_id AND o.archived_UTC IS NULL
        WHERE aa.id = ?
        LIMIT 1`,
         [assessmentId],
@@ -1536,9 +1734,10 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         return { error: "Assessment is already active" };
       }
 
-      let restored: boolean;
+      let restoreWrite: Awaited<ReturnType<typeof runAuditWrite<boolean>>>;
       try {
-        restored = await withTransaction(async (conn) => {
+        restoreWrite = await runAuditWrite(set, async (conn) => {
+          await lockAuditForWrite(conn, Number(rows[0].audit_id), { canWriteCompleted: true });
           // The restored row continues after every row of its requirement (a newer one may have been created and
           // archived meanwhile), so a version a client saw on another row never matches it.
           const [maxRows] = await conn.query<RowDataPacket[]>(
@@ -1579,7 +1778,8 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         throw error;
       }
 
-      if (!restored) {
+      if (!restoreWrite.ok) return restoreWrite.body;
+      if (!restoreWrite.value) {
         set.status = 409;
         return { error: "Assessment could not be restored" };
       }
@@ -1677,6 +1877,10 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
       if (!hasOrgRole(auth, orgId, "viewer")) {
         set.status = 403;
         return forbidden;
+      }
+      if (!(await activeOrgExists(orgId))) {
+        set.status = 404;
+        return notFound;
       }
 
       const [rows] = await db.query<RowDataPacket[]>(

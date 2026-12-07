@@ -2,7 +2,7 @@
 // Copyright (C) 2026 UncleJS
 
 import { History } from "lucide-react";
-import { formatLocalTimestamp } from "../../lib/date-format";
+import { formatDateOnly, formatLocalTimestamp } from "../../lib/date-format";
 import { decodeHtmlEntities } from "../../lib/text-format";
 import PageSection from "../layout/page-section";
 import { Card, CardContent } from "../ui/card";
@@ -22,6 +22,9 @@ export const auditEventLabel = (eventType: string): string => {
   if (eventType === "conclusion_changed") return "Conclusion updated";
   if (eventType === "assessment_archived") return "Assessment archived";
   if (eventType === "assessment_restored") return "Assessment restored";
+  if (eventType === "audit_updated") return "Audit details edited";
+  if (eventType === "audit_archived") return "Audit archived";
+  if (eventType === "audit_restored") return "Audit restored";
   return eventType;
 };
 
@@ -41,6 +44,20 @@ export const auditEventSummary = (event: any): string => {
     return newValue?.conclusionText ? "Conclusion text updated" : "Conclusion cleared";
   }
 
+  if (event.event_type === "audit_updated") {
+    const changes: string[] = [];
+    if (newValue?.name !== undefined) {
+      changes.push(`Name: ${oldValue?.name ?? ""} → ${newValue.name}`);
+    }
+    if (newValue?.auditDate !== undefined) {
+      changes.push(`Date: ${formatDateOnly(oldValue?.auditDate)} → ${formatDateOnly(newValue.auditDate)}`);
+    }
+    return changes.join("; ");
+  }
+
+  if (event.event_type === "audit_archived") return "Hidden from lists, reads and exports";
+  if (event.event_type === "audit_restored") return "Back in the audit list";
+
   if (event.event_type === "assessment_archived" || event.event_type === "assessment_restored") {
     return `Assessment #${event.entity_key || "?"}`;
   }
@@ -54,7 +71,7 @@ export function ActivityPanel({ workspace }: { workspace: any }) {
     <PageSection
       title="3. Audit activity"
       eyebrow="Timeline"
-      description="Review status changes, saved updates, and archived or restored assessments in local time."
+      description="Review status changes, edits, saved updates, and archived or restored items in local time."
     >
       {(workspace.auditEvents ?? []).length === 0 ? (
         <p className="text-sm text-muted">No audit-level activity recorded yet.</p>

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 UncleJS
 
-import { ArrowRight, FilePlus2 } from "lucide-react";
+import { ArchiveRestore, ArrowRight, FilePlus2 } from "lucide-react";
 import Link from "next/link";
 import { formatDateOnly, formatLocalTimestamp } from "../../lib/date-format";
 import { decodeHtmlEntities } from "../../lib/text-format";
@@ -16,12 +16,14 @@ type AuditListItem = {
   audit_date_UTC: string;
   created_UTC?: string;
   updated_UTC?: string;
+  archived_UTC?: string;
 };
 
 export default function AuditsSection({
   filters,
   table,
   actions,
+  archived,
 }: {
   filters: {
     statusFilter: string;
@@ -44,6 +46,16 @@ export default function AuditsSection({
     nextStatusForQuickAction: (status: string) => "draft" | "in_progress" | "completed" | null;
     updateAuditStatus: (auditId: number, status: "draft" | "in_progress" | "completed") => void;
     quickActionLabel: (status: string) => string;
+  };
+  /** Archived audits; only shown to lead auditors and above in the selected client. */
+  archived: {
+    canView: boolean;
+    show: boolean;
+    setShow: (value: boolean) => void;
+    rows: AuditListItem[];
+    error: string;
+    restoringAuditId: number | null;
+    restoreAudit: (auditId: number) => void;
   };
 }) {
   return (
@@ -195,6 +207,71 @@ export default function AuditsSection({
           )}
         </div>
       </div>
+
+      {archived.canView ? (
+        <div className="space-y-3">
+          <label className="flex items-center gap-2 text-sm text-fg-secondary">
+            <input
+              type="checkbox"
+              className="size-4 w-4 accent-primary"
+              checked={archived.show}
+              onChange={(event) => archived.setShow(event.target.checked)}
+            />
+            <span>Show archived audits</span>
+          </label>
+          {archived.show ? (
+            <div className="overflow-x-auto rounded-2xl border border-border/80">
+              {archived.error ? (
+                <p role="alert" className="p-6 text-sm text-danger-fg">
+                  {archived.error}
+                </p>
+              ) : archived.rows.length === 0 ? (
+                <p className="p-6 text-sm text-muted">No archived audits for this client.</p>
+              ) : (
+                <table className="data-table min-w-[700px]">
+                  <caption className="sr-only">Archived audits</caption>
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>Name</th>
+                      <th>Status</th>
+                      <th>Audit date</th>
+                      <th>Archived</th>
+                      <th>Restore</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {archived.rows.map((audit) => (
+                      <tr key={`archived-${audit.id}`}>
+                        <td className="font-mono text-muted">#{audit.id}</td>
+                        <td>
+                          <div className="font-medium text-fg">{decodeHtmlEntities(audit.name)}</div>
+                        </td>
+                        <td>
+                          <Badge variant={statusVariant(audit.status)}>{audit.status.replace("_", " ")}</Badge>
+                        </td>
+                        <td>{formatDateOnly(audit.audit_date_UTC)}</td>
+                        <td>{audit.archived_UTC ? formatLocalTimestamp(audit.archived_UTC) : "—"}</td>
+                        <td>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={archived.restoringAuditId !== null}
+                            onClick={() => archived.restoreAudit(audit.id)}
+                          >
+                            <ArchiveRestore className="size-4" />
+                            {archived.restoringAuditId === audit.id ? "Restoring…" : "Restore"}
+                          </Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </PageSection>
   );
 }
