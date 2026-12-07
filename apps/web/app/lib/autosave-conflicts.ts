@@ -10,8 +10,7 @@
  *   `null` means "I saw no row"; omitting it means last write wins.
  * - Success may return `items: [{ <key>, version }]` (conclusion: `version`) for the new bases.
  * - A stale base yields 409 `{ error: "Conflict", conflicts: [{ <key>, currentVersion }] }`.
- * The API still accepts the older `baseUpdatedUTC` (a millisecond stamp) for one release; this client no longer
- * sends it, because two commits in the same millisecond looked equal to it.
+ * The older millisecond-stamp base (`baseUpdatedUTC`) was removed; the API now rejects it with 400.
  */
 
 import { parseUtcTimestamp } from "./date-format";

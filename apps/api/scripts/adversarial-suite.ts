@@ -773,9 +773,7 @@ const main = async (): Promise<void> => {
     if (conflicts[0].currentVersion !== after.version) {
       fail(`currentVersion ${conflicts[0].currentVersion} != stored ${after.version}`);
     }
-    if (conflicts[0].currentUpdatedUTC !== after.updatedAt) {
-      fail(`currentUpdatedUTC ${conflicts[0].currentUpdatedUTC} != stored ${after.updatedAt}`);
-    }
+    if ("currentUpdatedUTC" in conflicts[0]) fail("409 conflict still carries the removed currentUpdatedUTC");
     if (after.commentText !== "occ1") fail(`stored comment is ${after.commentText}`);
     const latest = after.version;
     const fresh = await api("PUT", `/audits/${auditWork}/assessments`, {
@@ -786,33 +784,32 @@ const main = async (): Promise<void> => {
     });
     expectOk(fresh, "write with the returned version");
   });
-  await check("D", "deprecated baseUpdatedUTC fallback still detects a stale base", async () => {
+  await check("D", "the removed baseUpdatedUTC field gets a 400, not a silent last-write-wins", async () => {
     const r = nextReq();
     const seed = await api("PUT", `/audits/${auditWork}/assessments`, {
       session: adminSession,
-      body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "fb0" }] },
+      body: { items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "rm0" }] },
     });
     expectOk(seed, "seed");
     const base = requirementOf(await getWorkspace(auditWork), r.requirementCode).updatedAt;
     if (!base) fail("workspace has no updatedAt");
-    // Keep the two writes in different milliseconds; the stamp check cannot tell same-millisecond writes apart.
-    await Bun.sleep(5);
-    const first = await api("PUT", `/audits/${auditWork}/assessments`, {
-      session: adminSession,
-      body: {
-        items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "fb1", baseUpdatedUTC: base }],
-      },
-    });
-    expectOk(first, "fresh stamp");
-    const stale = await api("PUT", `/audits/${auditWork}/assessments`, {
-      session: adminSession,
-      body: {
-        items: [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "fb2", baseUpdatedUTC: base }],
-      },
-    });
-    expectStatus(stale, 409, "stale stamp");
+    const items = [{ requirementCode: r.requirementCode, scoreLabel: "1", commentText: "rm1", baseUpdatedUTC: base }];
+    const rejected = [
+      await api("PUT", `/audits/${auditWork}/assessments`, { session: adminSession, body: { items } }),
+      await api("PUT", `/audits/${auditWork}/conclusion`, {
+        session: adminSession,
+        body: { conclusionText: "rm", baseUpdatedUTC: null },
+      }),
+    ];
+    for (const [i, res] of rejected.entries()) {
+      expectStatus(res, 400, `request ${i + 1} with baseUpdatedUTC`);
+      // The 400 must come from the removed-field rule, not from some other validation error.
+      if (!JSON.stringify(res.json ?? {}).includes("baseUpdatedUTC was removed")) {
+        fail(`400 body does not name the removed field: ${JSON.stringify(res.json)}`);
+      }
+    }
     const stored = requirementOf(await getWorkspace(auditWork), r.requirementCode).commentText;
-    if (stored !== "fb1") fail(`stale write landed: ${stored}`);
+    if (stored !== "rm0") fail(`rejected write landed: ${stored}`);
   });
   await check("D", "assessment stale base in a multi-item PUT writes nothing", async () => {
     const r1 = nextReq();

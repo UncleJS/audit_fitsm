@@ -239,16 +239,12 @@ describe("concurrency helpers", () => {
     expect(
       parseConflicts(
         {
-          conflicts: [
-            { requirementCode: "PR2.1", currentVersion: 4, currentUpdatedUTC: "2026-12-04T10:00:00.000Z" },
-            { bogus: 1 },
-            null,
-          ],
+          conflicts: [{ requirementCode: "PR2.1", currentVersion: 4 }, { bogus: 1 }, null],
         },
         "requirementCode",
       ),
     ).toEqual([{ key: "PR2.1", currentVersion: 4 }]);
-    expect(parseConflicts({ conflicts: [{ currentVersion: null, currentUpdatedUTC: null }] }, null)).toEqual([
+    expect(parseConflicts({ conflicts: [{ currentVersion: null }] }, null)).toEqual([
       { key: SINGLE_ROW_KEY, currentVersion: null },
     ]);
   });

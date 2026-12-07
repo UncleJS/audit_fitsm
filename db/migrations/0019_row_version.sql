@@ -6,7 +6,7 @@
 -- bumps it in the same statement as every update of the row; a row created for a slot (audit + requirement /
 -- field / conclusion) that had archived rows continues from their highest version, so a stale client version
 -- can never match a newer row. Existing rows start at 1. Clients send the version back as baseVersion;
--- baseUpdatedUTC stays accepted as a fallback for one release.
+-- The old baseUpdatedUTC fallback was removed on 2026-12-07.
 ALTER TABLE audit_assessments
   ADD COLUMN IF NOT EXISTS row_version INT UNSIGNED NOT NULL DEFAULT 1;
 

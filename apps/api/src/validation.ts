@@ -69,52 +69,23 @@ export const dbUtcToIso = (value: unknown): string | null => {
   return ms === null ? null : new Date(ms).toISOString();
 };
 
-const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
-
-/** Parses a full ISO 8601 instant (with `Z` or an offset) to epoch milliseconds (truncated), or null. */
-export const isoToMs = (value: unknown): number | null => {
-  if (typeof value !== "string" || value.length > 40 || !ISO_INSTANT.test(value)) return null;
-  // Date.parse only understands up to 3 fractional digits; truncate extra precision first.
-  const normalized = value.replace(/(\.\d{3})\d+/, "$1");
-  const ms = Date.parse(normalized);
-  return Number.isFinite(ms) ? ms : null;
-};
-
-/**
- * Optimistic-concurrency check. `base` undefined means the client sent no base (last write wins). A null base
- * means the client saw no row; any existing row is then a conflict. Otherwise the instants must match exactly
- * at millisecond precision.
- */
-export const isConcurrencyConflict = (base: string | null | undefined, currentDbValue: unknown): boolean => {
-  if (base === undefined) return false;
-  const currentMs = dbUtcToMs(currentDbValue);
-  if (base === null) return currentMs !== null;
-  const baseMs = isoToMs(base);
-  return baseMs === null || currentMs === null || baseMs !== currentMs;
-};
-
 /** A client's optimistic-concurrency base for one row, as sent in a PUT item (or the conclusion body). */
 export type RowConcurrencyBase = {
   /** The row `version` the client last saw; null means "I saw no row"; omitted means "not sent". */
   baseVersion?: number | null;
-  /** Deprecated fallback (one release): the row `updatedAt` the client last saw. Used only without baseVersion. */
-  baseUpdatedUTC?: string | null;
 };
 
-/** The stored row a base is checked against: its integer row_version and its updated_UTC DB value. */
-export type StoredRowStamp = { version: unknown; updatedUTC: unknown } | null;
+/** The stored row a base is checked against: its integer row_version. */
+export type StoredRowStamp = { version: unknown } | null;
 
 /**
  * Optimistic-concurrency check by row version. With `baseVersion` present it alone decides: null conflicts with
- * any stored row; a number must equal the stored row_version. Without it, the deprecated `baseUpdatedUTC` is
- * compared at millisecond precision (see isConcurrencyConflict). Sending neither means last write wins.
+ * any stored row; a number must equal the stored row_version. Omitted means last write wins.
  */
 export const isRowConflict = (base: RowConcurrencyBase, current: StoredRowStamp): boolean => {
-  if (base.baseVersion !== undefined) {
-    if (base.baseVersion === null) return current !== null;
-    return current === null || rowVersionOf(current.version) !== base.baseVersion;
-  }
-  return isConcurrencyConflict(base.baseUpdatedUTC, current?.updatedUTC ?? null);
+  if (base.baseVersion === undefined) return false;
+  if (base.baseVersion === null) return current !== null;
+  return current === null || rowVersionOf(current.version) !== base.baseVersion;
 };
 
 /** A DB row_version value as a positive integer, or null when absent or invalid. */

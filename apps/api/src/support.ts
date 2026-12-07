@@ -14,7 +14,7 @@ import { clientAddress } from "./rate-limit";
 import { hasRole, type RoleCode } from "./rbac";
 import { clearSessionCookieHeader, readSessionCookie, sessionCookieHeader } from "./session-cookie";
 import type { AuthPayload, AuthVia } from "./types";
-import { isoToMs, isRealCalendarDate, MAX_AUDIT_YEAR, MIN_AUDIT_YEAR } from "./validation";
+import { isRealCalendarDate, MAX_AUDIT_YEAR, MIN_AUDIT_YEAR } from "./validation";
 
 export const insertIdOf = (result: unknown): number => {
   if (result && typeof result === "object" && "insertId" in result) {
@@ -385,20 +385,17 @@ export const MAX_ROW_VERSION = 4_294_967_295;
 
 /**
  * Optimistic-concurrency base: the row's integer `version` as last read. null means "I saw no row"; omitted
- * means "not sent" (then baseUpdatedUTC applies; with neither, last write wins).
+ * means "not sent" (last write wins).
  */
 const baseVersion = z.number().int().min(1).max(MAX_ROW_VERSION).nullable().optional();
 
 /**
- * Deprecated fallback for one release (used only when baseVersion is absent): the row's `updatedAt` as last read
- * (ISO 8601 with Z or offset). null means "I saw no row".
+ * Removed field: the old timestamp-based concurrency base. Zod strips unknown keys, so without this an old client
+ * sending only baseUpdatedUTC would silently fall back to last write wins. Reject it with a 400 instead.
  */
-const baseUpdatedUTC = z
-  .string()
-  .max(40)
-  .refine((value) => isoToMs(value) !== null, { message: "baseUpdatedUTC must be an ISO 8601 instant" })
-  .nullable()
-  .optional();
+const baseUpdatedUTC = z.undefined({
+  invalid_type_error: "baseUpdatedUTC was removed; send baseVersion (the row version) instead",
+});
 
 export const scopeTargetsSchema = z.object({
   items: z

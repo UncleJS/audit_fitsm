@@ -126,7 +126,7 @@ Request bodies are validated with zod. Invalid payloads return `400`, duplicate 
 
 ### Optimistic concurrency
 
-Assessments, detail responses and the conclusion each have an integer `row_version` (migration `0019`), bumped in the same statement as every update. Clients send `baseVersion` (`null` means no row yet; omitted means last write wins). Responses carry `version`, and a `409` conflict carries `currentVersion`. The deprecated `baseUpdatedUTC` / `currentUpdatedUTC` pair is kept for one release and is used only when `baseVersion` is absent. The old stamp compared milliseconds, so two commits in the same millisecond could look equal. See [api-surface.md](api-surface.md).
+Assessments, detail responses and the conclusion each have an integer `row_version` (migration `0019`), bumped in the same statement as every update. Clients send `baseVersion` (`null` means no row yet; omitted means last write wins). Responses carry `version`, and a `409` conflict carries `currentVersion`. The older `baseUpdatedUTC` / `currentUpdatedUTC` stamp pair was removed on 2026-12-07: it compared milliseconds, so two commits in the same millisecond could look equal. A request that still sends `baseUpdatedUTC` gets `400` instead of falling back to last write wins. See [api-surface.md](api-surface.md).
 
 [↑ Back to TOC](#table-of-contents)
 

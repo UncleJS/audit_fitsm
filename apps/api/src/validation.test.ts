@@ -7,8 +7,6 @@ import {
   dbUtcToMs,
   exportIdsToPrune,
   invalidIdParams,
-  isConcurrencyConflict,
-  isoToMs,
   isRealCalendarDate,
   isRowConflict,
   PayloadTooLargeError,
@@ -112,41 +110,10 @@ describe("DB UTC and ISO conversion", () => {
     expect(dbUtcToMs("not a date")).toBeNull();
     expect(dbUtcToIso(null)).toBeNull();
   });
-
-  it("parses strict ISO instants only", () => {
-    expect(isoToMs("2026-11-08T14:05:09.123Z")).toBe(Date.UTC(2026, 10, 8, 14, 5, 9, 123));
-    expect(isoToMs("2026-11-08T16:05:09.123+02:00")).toBe(Date.UTC(2026, 10, 8, 14, 5, 9, 123));
-    expect(isoToMs("2026-11-08T14:05:09.123456789Z")).toBe(Date.UTC(2026, 10, 8, 14, 5, 9, 123));
-    expect(isoToMs("2026-11-08T14:05:09Z")).toBe(Date.UTC(2026, 10, 8, 14, 5, 9, 0));
-    expect(isoToMs("2026-11-08 14:05:09")).toBeNull();
-    expect(isoToMs("2026-11-08T14:05:09")).toBeNull();
-    expect(isoToMs("yesterday")).toBeNull();
-    expect(isoToMs(123)).toBeNull();
-  });
-});
-
-describe("isConcurrencyConflict", () => {
-  it("treats an omitted base as last write wins", () => {
-    expect(isConcurrencyConflict(undefined, "2026-11-08 14:05:09.123")).toBe(false);
-    expect(isConcurrencyConflict(undefined, null)).toBe(false);
-  });
-
-  it("treats a null base as 'no row seen'", () => {
-    expect(isConcurrencyConflict(null, null)).toBe(false);
-    expect(isConcurrencyConflict(null, "2026-11-08 14:05:09.123")).toBe(true);
-  });
-
-  it("compares at millisecond precision", () => {
-    expect(isConcurrencyConflict("2026-11-08T14:05:09.123Z", "2026-11-08 14:05:09.123")).toBe(false);
-    expect(isConcurrencyConflict("2026-11-08T14:05:09.124Z", "2026-11-08 14:05:09.123")).toBe(true);
-    expect(isConcurrencyConflict("2026-11-08T14:05:09Z", "2026-11-08 14:05:09.000")).toBe(false);
-    expect(isConcurrencyConflict("2026-11-08T14:05:09.123Z", null)).toBe(true);
-    expect(isConcurrencyConflict("garbage", "2026-11-08 14:05:09.123")).toBe(true);
-  });
 });
 
 describe("isRowConflict", () => {
-  const row = { version: 3, updatedUTC: "2026-11-08 14:05:09.123" };
+  const row = { version: 3 };
 
   it("treats a request without any base as last write wins", () => {
     expect(isRowConflict({}, row)).toBe(false);
@@ -157,7 +124,7 @@ describe("isRowConflict", () => {
     expect(isRowConflict({ baseVersion: 3 }, row)).toBe(false);
     expect(isRowConflict({ baseVersion: 2 }, row)).toBe(true);
     expect(isRowConflict({ baseVersion: 4 }, row)).toBe(true);
-    expect(isRowConflict({ baseVersion: 3 }, { version: "3", updatedUTC: null })).toBe(false);
+    expect(isRowConflict({ baseVersion: 3 }, { version: "3" })).toBe(false);
     expect(isRowConflict({ baseVersion: 1 }, null)).toBe(true);
   });
 
@@ -166,22 +133,9 @@ describe("isRowConflict", () => {
     expect(isRowConflict({ baseVersion: null }, row)).toBe(true);
   });
 
-  it("detects two commits in the same millisecond, which the stamp check cannot", () => {
-    const afterSecondCommit = { version: 4, updatedUTC: row.updatedUTC };
-    expect(isRowConflict({ baseUpdatedUTC: "2026-11-08T14:05:09.123Z" }, afterSecondCommit)).toBe(false);
+  it("detects two commits in the same millisecond", () => {
+    const afterSecondCommit = { version: 4 };
     expect(isRowConflict({ baseVersion: 3 }, afterSecondCommit)).toBe(true);
-  });
-
-  it("uses baseVersion over baseUpdatedUTC when both are sent", () => {
-    expect(isRowConflict({ baseVersion: 3, baseUpdatedUTC: "2000-01-01T00:00:00.000Z" }, row)).toBe(false);
-    expect(isRowConflict({ baseVersion: 2, baseUpdatedUTC: "2026-11-08T14:05:09.123Z" }, row)).toBe(true);
-  });
-
-  it("falls back to baseUpdatedUTC without baseVersion", () => {
-    expect(isRowConflict({ baseUpdatedUTC: "2026-11-08T14:05:09.123Z" }, row)).toBe(false);
-    expect(isRowConflict({ baseUpdatedUTC: "2026-11-08T14:05:09.124Z" }, row)).toBe(true);
-    expect(isRowConflict({ baseUpdatedUTC: null }, row)).toBe(true);
-    expect(isRowConflict({ baseUpdatedUTC: null }, null)).toBe(false);
   });
 });
 

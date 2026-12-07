@@ -125,17 +125,12 @@ const unknownReferences = (lists: Record<string, string[]>): Record<string, unkn
 /** Null-aware equality for nullable text/number columns. */
 const sameValue = (a: unknown, b: unknown): boolean => (a ?? null) === (b ?? null);
 
-/** Concurrency stamp (row_version and updated_UTC) of a locked row, or null when no row is stored. */
-const stampOf = (row: RowDataPacket | null | undefined): StoredRowStamp =>
-  row ? { version: row.row_version, updatedUTC: row.updated_UTC } : null;
+/** Concurrency stamp (row_version) of a locked row, or null when no row is stored. */
+const stampOf = (row: RowDataPacket | null | undefined): StoredRowStamp => (row ? { version: row.row_version } : null);
 
-/**
- * The stored row's concurrency fields for a 409 conflict entry. currentUpdatedUTC is kept for one release next to
- * currentVersion, for clients that still send baseUpdatedUTC.
- */
+/** The stored row's concurrency field for a 409 conflict entry. */
 const currentStampOf = (row: RowDataPacket | null | undefined) => ({
   currentVersion: rowVersionOf(row?.row_version),
-  currentUpdatedUTC: dbUtcToIso(row?.updated_UTC),
 });
 
 /** Rows per multi-row INSERT / UPDATE, so one statement stays well below max_allowed_packet. */
@@ -1371,7 +1366,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         },
         groupedProcesses: Array.from(groups.values()),
         // version fields (row_version) are the values to send back as baseVersion. updatedAt fields (ISO 8601
-        // UTC, ms precision) are informational; baseUpdatedUTC is still accepted for one release.
+        // UTC, ms precision) are informational.
         details: details.map((row) => ({
           ...row,
           updatedAt: dbUtcToIso(row.updated_UTC),

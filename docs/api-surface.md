@@ -31,7 +31,7 @@ Route inventory for API v0.1. Base URL: `http://127.0.0.1:1261`. The machine-rea
 - Unknown reference values in a write (`requirementCode`, `scoreLabel`, `fieldKey`, `processCode`, `scopeCode`) return `400 {"error":"Invalid request payload","unknown":{...}}` and nothing is written.
 - Partial updates: in assessment, detail and conclusion writes an omitted field keeps its stored value and an explicit `null` clears it.
 - Optimistic concurrency uses an integer `row_version` per row (assessments, details and conclusion; migration `0019`). Assessment items, detail items and the conclusion body accept an optional `baseVersion`: the `version` the client last saw, or `null` for "no row yet". Omitting it means last write wins. Responses carry `version` per row. On any mismatch nothing is written and the API returns `409 {"error":"Conflict","conflicts":[...]}` with the stored `currentVersion` per item.
-- Deprecated, kept for one release: `baseUpdatedUTC` (the `updatedAt` last seen) and `currentUpdatedUTC` in conflicts. `baseUpdatedUTC` is used only when `baseVersion` is absent.
+- The older millisecond-stamp fields `baseUpdatedUTC` and `currentUpdatedUTC` were removed on 2026-12-07. A request that still sends `baseUpdatedUTC` gets `400`, so it can't silently fall back to last write wins.
 
 | Status | Meaning |
 |--------|---------|
@@ -142,7 +142,7 @@ Behavior notes:
 Behavior notes:
 
 - score, comment and evidence updates are saved through `PUT /audits/:auditId/assessments`
-- items: `{ requirementCode, scoreLabel?, commentText?, evidenceText?, baseVersion?, baseUpdatedUTC? }`; a new row without `scoreLabel` starts at `Select …`
+- items: `{ requirementCode, scoreLabel?, commentText?, evidenceText?, baseVersion? }`; a new row without `scoreLabel` starts at `Select …`
 - returns `{ updated, items: [{ requirementCode, updatedAt, version }] }`; `updated` counts rows actually changed
 - the PUT is batched: one locking read of the affected rows, then multi-row writes in chunks of 100
 - the web workspace uses debounced autosave and visible manual save controls for these updates
@@ -185,8 +185,8 @@ Behavior notes:
 
 - details can be edited by normal audit editors while the audit is writable
 - conclusion editing requires lead-auditor-level access
-- `PUT /audits/:auditId/details` items: `{ fieldKey, responseText?, noteText?, baseVersion?, baseUpdatedUTC? }`; returns `{ updated, items: [{ fieldKey, updatedAt, version }] }`
-- `PUT /audits/:auditId/conclusion` body: `{ conclusionText?, baseVersion?, baseUpdatedUTC? }`; returns `{ updated, updatedAt, version }`. A concurrency conflict returns `409 {"error":"Conflict","conflicts":[{ currentVersion, currentUpdatedUTC }]}`
+- `PUT /audits/:auditId/details` items: `{ fieldKey, responseText?, noteText?, baseVersion? }`; returns `{ updated, items: [{ fieldKey, updatedAt, version }] }`
+- `PUT /audits/:auditId/conclusion` body: `{ conclusionText?, baseVersion? }`; returns `{ updated, updatedAt, version }`. A concurrency conflict returns `409 {"error":"Conflict","conflicts":[{ currentVersion }]}`
 - `GET` details rows and the conclusion include `updatedAt`
 - the web workspace autosaves these fields and also offers `Save details` and `Save conclusion`
 
