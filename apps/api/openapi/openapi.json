@@ -140,6 +140,51 @@
           }
         },
         "description": "Nothing was written; reload and retry with the current version."
+      },
+      "ClientName": {
+        "type": "string",
+        "pattern": "^[\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*(?:[^\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff][\\s\\S]{0,189}[^\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff])[\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*$",
+        "description": "Client name. Leading and trailing whitespace is trimmed; 2-191 characters remain."
+      },
+      "DisplayName": {
+        "type": "string",
+        "pattern": "^[\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*(?:[^\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff][\\s\\S]{0,189}[^\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff])[\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*$",
+        "description": "Display name. Leading and trailing whitespace is trimmed; 2-191 characters remain."
+      },
+      "AuditName": {
+        "type": "string",
+        "pattern": "^[\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*(?:[^\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff][\\s\\S]{0,253}[^\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff])[\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*$",
+        "description": "Audit name. Leading and trailing whitespace is trimmed; 2-255 characters remain."
+      },
+      "CodeText": {
+        "type": "string",
+        "pattern": "^[\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*[^\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff](?:[\\s\\S]{0,253}[^\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff])?[\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*$",
+        "description": "Catalog code or key; unknown values return 400. Leading and trailing whitespace is trimmed; 1-255 characters remain."
+      },
+      "GoalLevel": {
+        "anyOf": [
+          {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4
+          },
+          {
+            "type": "string",
+            "enum": ["1", "2", "3", "4", "01", "02", "03", "04"]
+          }
+        ],
+        "description": "Goal level 1-4 (the seeded target levels), as a number or a digit string"
+      },
+      "Email": {
+        "type": "string",
+        "maxLength": 191,
+        "pattern": "^(?!\\.)(?!.*\\.\\.)[A-Za-z0-9_'+\\-.]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9-]*\\.)+[A-Za-z]{2,}$",
+        "description": "Email address (the API's validator: no quoted local parts or IP literals)"
+      },
+      "RoleCode": {
+        "type": "string",
+        "enum": ["system_admin", "org_admin", "lead_auditor", "auditor", "viewer"],
+        "description": "A role code from GET /roles; any other code returns 400, and system_admin cannot be assigned through the org endpoints (403)"
       }
     },
     "parameters": {
@@ -191,6 +236,16 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/Conflict"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "No session, or the session is invalid or expired",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
             }
           }
         }
@@ -388,6 +443,9 @@
         "responses": {
           "200": {
             "description": "Client list"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       },
@@ -402,7 +460,7 @@
                 "required": ["name"],
                 "properties": {
                   "name": {
-                    "type": "string"
+                    "$ref": "#/components/schemas/ClientName"
                   }
                 }
               }
@@ -421,6 +479,19 @@
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "A client with this name already exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "parameters": [
@@ -436,6 +507,9 @@
         "responses": {
           "200": {
             "description": "Role list"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -450,7 +524,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           }
@@ -461,6 +536,19 @@
           },
           "400": {
             "$ref": "#/components/responses/InvalidId"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Role not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       },
@@ -473,7 +561,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -485,11 +574,24 @@
           "201": {
             "description": "Created"
           },
+          "400": {
+            "description": "Invalid or malformed payload"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "403": {
             "description": "Forbidden, or missing CSRF header"
           },
-          "400": {
-            "description": "Invalid or malformed payload"
+          "404": {
+            "description": "The organisation does not exist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
           "409": {
             "description": "The email belongs to an account that cannot be added to this client (one generic message for every reason)",
@@ -505,7 +607,40 @@
             "$ref": "#/components/responses/PayloadTooLarge"
           }
         },
-        "description": "Creates a user, or grants roles to an existing account that already has a membership in this org (system admins: any non-system-admin account). Never changes an existing password or name. roles: at most 20 codes of up to 64 characters; email up to 191 characters."
+        "description": "Creates a user, or grants roles to an existing account that already has a membership in this org (system admins: any non-system-admin account). Never changes an existing password or name. roles: at most 20 codes of up to 64 characters; email up to 191 characters.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email", "password", "displayName", "roles"],
+                "properties": {
+                  "email": {
+                    "$ref": "#/components/schemas/Email"
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 8,
+                    "maxLength": 1024
+                  },
+                  "displayName": {
+                    "$ref": "#/components/schemas/DisplayName"
+                  },
+                  "roles": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": {
+                      "$ref": "#/components/schemas/RoleCode"
+                    },
+                    "description": "system_admin cannot be assigned here (403)"
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/orgs/{orgId}/users/{userId}/roles": {
@@ -518,7 +653,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -528,7 +664,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -557,7 +694,7 @@
             "$ref": "#/components/responses/PayloadTooLarge"
           },
           "404": {
-            "description": "User does not exist or has no membership (active or archived) in this org (system admins may manage any user)",
+            "description": "The organisation does not exist, or the user does not exist or has no membership (active or archived) in this org (system admins may manage any user)",
             "content": {
               "application/json": {
                 "schema": {
@@ -575,6 +712,31 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["roles"],
+                "properties": {
+                  "roles": {
+                    "type": "array",
+                    "minItems": 0,
+                    "maxItems": 20,
+                    "items": {
+                      "$ref": "#/components/schemas/RoleCode"
+                    },
+                    "description": "The complete role set for this org; an empty list removes the user's roles in this org. system_admin cannot be assigned here (403)"
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -589,7 +751,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           }
@@ -610,6 +773,19 @@
           },
           "400": {
             "$ref": "#/components/responses/InvalidId"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Role not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       },
@@ -622,7 +798,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -639,11 +816,18 @@
                 "required": ["name", "auditDate"],
                 "properties": {
                   "name": {
-                    "type": "string"
+                    "$ref": "#/components/schemas/AuditName"
                   },
                   "auditDate": {
                     "type": "string",
-                    "format": "date"
+                    "format": "date",
+                    "pattern": "^(?:19|2[0-9])[0-9]{2}-[0-9]{2}-[0-9]{2}$",
+                    "description": "Real calendar date, yyyy-MM-dd, year 1900-2999"
+                  },
+                  "certGoalLevel": {
+                    "$ref": "#/components/schemas/GoalLevel",
+                    "default": 3,
+                    "description": "Applied to every process target at creation (default 3)"
                   }
                 }
               }
@@ -682,6 +866,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         },
         "description": "auditDate must be a real yyyy-MM-dd date with a year from 1900 to 2999."
@@ -697,7 +884,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -747,6 +935,9 @@
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -761,7 +952,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           }
@@ -775,6 +967,19 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Role not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -789,7 +994,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -809,7 +1015,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
+                  "anyOf": [
                     {
                       "$ref": "#/components/schemas/Error"
                     },
@@ -826,9 +1032,67 @@
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "The audit is not in draft status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
-        "description": "An omitted customGoalLevel keeps the stored value; null clears it. Returns { updated } with the number of rows written."
+        "description": "An omitted customGoalLevel keeps the stored value; null clears it. Returns { updated } with the number of rows written.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["items"],
+                "properties": {
+                  "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 1000,
+                    "items": {
+                      "type": "object",
+                      "required": ["processCode", "certGoalLevel", "scopeCode"],
+                      "properties": {
+                        "processCode": {
+                          "$ref": "#/components/schemas/CodeText"
+                        },
+                        "certGoalLevel": {
+                          "$ref": "#/components/schemas/GoalLevel"
+                        },
+                        "customGoalLevel": {
+                          "anyOf": [
+                            {
+                              "$ref": "#/components/schemas/GoalLevel"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "description": "Omit to keep, null to clear"
+                        },
+                        "scopeCode": {
+                          "type": "string",
+                          "enum": ["IN_SCOPE", "OUT_OF_SCOPE"]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/audits/{auditId}/assessments": {
@@ -841,7 +1105,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -894,7 +1159,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
+                  "anyOf": [
                     {
                       "$ref": "#/components/schemas/Error"
                     },
@@ -914,6 +1179,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         },
         "requestBody": {
@@ -933,19 +1201,22 @@
                       "required": ["requirementCode"],
                       "properties": {
                         "requirementCode": {
-                          "type": "string"
+                          "$ref": "#/components/schemas/CodeText"
                         },
                         "scoreLabel": {
                           "type": "string",
-                          "description": "Omit to keep the stored score (new rows start at 'Select …'); unknown labels return 400"
+                          "description": "Omit to keep the stored score (new rows start at 'Select …'); unknown labels return 400",
+                          "maxLength": 255
                         },
                         "commentText": {
                           "type": ["string", "null"],
-                          "description": "Omit to keep, null to clear"
+                          "description": "Omit to keep, null to clear",
+                          "maxLength": 20000
                         },
                         "evidenceText": {
                           "type": ["string", "null"],
-                          "description": "Omit to keep, null to clear"
+                          "description": "Omit to keep, null to clear",
+                          "maxLength": 20000
                         },
                         "baseVersion": {
                           "type": ["integer", "null"],
@@ -973,7 +1244,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -996,6 +1268,28 @@
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["noteText"],
+                "properties": {
+                  "noteText": {
+                    "type": "string",
+                    "maxLength": 20000,
+                    "pattern": "[^\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]",
+                    "description": "Must contain a non-whitespace character; stored trimmed"
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -1010,7 +1304,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           }
@@ -1024,6 +1319,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -1038,7 +1336,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -1061,6 +1360,19 @@
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "The assessment is already archived, or could not be archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -1075,7 +1387,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -1108,6 +1421,9 @@
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -1122,7 +1438,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           }
@@ -1136,6 +1453,19 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Role not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       },
@@ -1148,7 +1478,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -1201,7 +1532,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
+                  "anyOf": [
                     {
                       "$ref": "#/components/schemas/Error"
                     },
@@ -1221,6 +1552,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         },
         "requestBody": {
@@ -1240,15 +1574,17 @@
                       "required": ["fieldKey"],
                       "properties": {
                         "fieldKey": {
-                          "type": "string"
+                          "$ref": "#/components/schemas/CodeText"
                         },
                         "responseText": {
                           "type": ["string", "null"],
-                          "description": "Omit to keep, null to clear"
+                          "description": "Omit to keep, null to clear",
+                          "maxLength": 20000
                         },
                         "noteText": {
                           "type": ["string", "null"],
-                          "description": "Omit to keep, null to clear"
+                          "description": "Omit to keep, null to clear",
+                          "maxLength": 20000
                         },
                         "baseVersion": {
                           "type": ["integer", "null"],
@@ -1276,7 +1612,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           }
@@ -1290,6 +1627,19 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Role not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       },
@@ -1302,7 +1652,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -1350,10 +1701,13 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         },
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
@@ -1361,7 +1715,8 @@
                 "properties": {
                   "conclusionText": {
                     "type": ["string", "null"],
-                    "description": "Omit to keep (no write), null to clear"
+                    "description": "Omit to keep (no write), null to clear",
+                    "maxLength": 20000
                   },
                   "baseVersion": {
                     "type": ["integer", "null"],
@@ -1386,7 +1741,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           }
@@ -1400,6 +1756,19 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Role not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -1414,7 +1783,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           }
@@ -1428,6 +1798,19 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Role not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -1442,7 +1825,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -1461,10 +1845,10 @@
             "required": false,
             "schema": {
               "type": "string",
-              "enum": ["0", "1", "true", "false"],
+              "pattern": "^[\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*(?:[01]|[Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee])?[\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*$",
               "default": "0"
             },
-            "description": "Opt-in: 1 prepends a UTF-8 byte order mark (U+FEFF) so Excel opens the file as UTF-8. Default output has no BOM. Other values return 400."
+            "description": "Opt-in: 1 or true prepends a UTF-8 byte order mark (U+FEFF) so Excel opens the file as UTF-8. 0, false or an empty value (the default) give no BOM. The value is trimmed and case-insensitive; anything else returns 400."
           }
         ],
         "responses": {
@@ -1476,6 +1860,19 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Role not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -1490,7 +1887,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -1509,10 +1907,10 @@
             "required": false,
             "schema": {
               "type": "string",
-              "enum": ["0", "1", "true", "false"],
+              "pattern": "^[\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*(?:[01]|[Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee])?[\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*$",
               "default": "0"
             },
-            "description": "Opt-in: 1 prepends a UTF-8 byte order mark (U+FEFF) so Excel opens the file as UTF-8. Default output has no BOM. Other values return 400."
+            "description": "Opt-in: 1 or true prepends a UTF-8 byte order mark (U+FEFF) so Excel opens the file as UTF-8. 0, false or an empty value (the default) give no BOM. The value is trimmed and case-insensitive; anything else returns 400."
           }
         ],
         "responses": {
@@ -1521,6 +1919,19 @@
           },
           "400": {
             "$ref": "#/components/responses/InvalidId"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Role not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -1535,7 +1946,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -1575,6 +1987,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         },
         "description": "Only the newest PDF_EXPORT_KEEP exports per audit are kept; older files are deleted and their rows archived."
@@ -1590,7 +2005,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           },
@@ -1600,7 +2016,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           }
@@ -1614,6 +2031,19 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Role not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -1628,7 +2058,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           }
@@ -1642,6 +2073,19 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Role not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -1656,7 +2100,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           }
@@ -1670,6 +2115,19 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Role not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -1684,7 +2142,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "description": "Positive integer ID; anything else returns 400"
           }
@@ -1695,6 +2154,19 @@
           },
           "400": {
             "$ref": "#/components/responses/InvalidId"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Role not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }

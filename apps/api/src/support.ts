@@ -344,21 +344,34 @@ export const loginSchema = z.object({
   password: z.string().min(1).max(1024),
 });
 
+/**
+ * A trimmed name of at least two characters, counted as code points (like the OpenAPI pattern), so a single
+ * character outside the Basic Multilingual Plane (two UTF-16 units) is not a valid name. The maximum stays in
+ * UTF-16 units, which is never looser than the column's limit.
+ */
+const trimmedName = (max: number) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .refine((value) => [...value].length >= 2, { message: "must be at least 2 characters" });
+
 export const createClientSchema = z.object({
-  name: z.string().trim().min(2).max(191),
+  name: trimmedName(191),
 });
 
 /**
- * A 1-5 goal level as a number or a plain digit string. z.coerce would also turn `[3]`, `true` or `" 3 "` into a
- * number, so only those two shapes are accepted.
+ * A 1-4 goal level as a number or a plain digit string. z.coerce would also turn `[3]`, `true` or `" 3 "` into a
+ * number, so only those two shapes are accepted. The range matches the seeded target_levels rows (the FK target of
+ * audit_scope_targets): capability scores stop at 4, so a higher goal could never be met.
  */
 const goalLevel = z.preprocess(
   (value) => (typeof value === "string" && /^\d{1,2}$/.test(value) ? Number(value) : value),
-  z.number().int().min(1).max(5),
+  z.number().int().min(1).max(4),
 );
 
 export const createAuditSchema = z.object({
-  name: z.string().trim().min(2).max(255),
+  name: trimmedName(255),
   auditDate: z.string().refine(isRealCalendarDate, {
     message: `auditDate must be a real calendar date (yyyy-MM-dd, years ${MIN_AUDIT_YEAR}-${MAX_AUDIT_YEAR})`,
   }),
@@ -372,7 +385,7 @@ export const updateStatusSchema = z.object({
 export const createOrgUserSchema = z.object({
   email: z.string().email().max(MAX_EMAIL),
   password: z.string().min(8).max(1024),
-  displayName: z.string().trim().min(2).max(191),
+  displayName: trimmedName(191),
   roles: z.array(z.string().min(1).max(MAX_ROLE_CODE)).min(1).max(MAX_ROLES_PER_REQUEST),
 });
 

@@ -967,7 +967,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         set.status = 401;
         return unauthorized;
       }
-      const parsed = auditConclusionSchema.safeParse(body ?? {});
+      const parsed = auditConclusionSchema.safeParse(body);
       if (!parsed.success) {
         set.status = 400;
         return invalidPayload("conclusion", parsed.error);

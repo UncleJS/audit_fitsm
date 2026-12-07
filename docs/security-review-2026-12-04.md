@@ -179,7 +179,7 @@ Ranked from most to least severe. None is critical or high. The three medium ris
 
 ## Recommended tools
 
-- **Schemathesis** against `apps/api/openapi/openapi.json`, for schema-driven API fuzzing.
+- **Schemathesis** against `apps/api/openapi/openapi.json`, for schema-driven API fuzzing. Done on 2026-12-07: see [api-fuzzing.md](api-fuzzing.md).
 - **OWASP ZAP** baseline scan against the web app and the API, with ASVS L2 as the checklist.
 - **Stryker** mutation testing on `redirect.ts`, `date-format.ts`, `text-format.ts`, `csv.ts` and `validation.ts`, to prove the tests would catch a removed check.
 - **k6** for load on the autosave PUTs and PDF export, with lock-wait monitoring.

@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+#
+# Schema-driven API fuzzing with Schemathesis. It never touches the dev pod: scripts/ci-strict.sh builds a throwaway
+# CI pod with random secrets (kept running for this run), then Schemathesis runs inside that pod against the API's
+# own /openapi.json as the CI admin. The fuzzer writes junk data, so the pod and its volumes are removed afterwards.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+source scripts/common.sh
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/fuzz-api.sh [--max-time SECONDS] [-- EXTRA_SCHEMATHESIS_ARGS...]
+
+Fuzz the API with Schemathesis in a throwaway CI pod, then remove the pod.
+
+Options:
+  --max-time SECONDS   Time budget for the Schemathesis run (default 600).
+  -h, --help           Show this help.
+  -- ARGS              Pass the remaining arguments to `schemathesis run`
+                       (e.g. -- --include-path-regex '^/audits').
+
+Env:
+  FUZZ_WEB_PORT (1266), FUZZ_APP_PORT (1267)  Host ports of the CI pod, so the
+                                              dev pod on 1260/1261 can keep running.
+  KEEP_CONTAINERS=1                           Keep the CI pod for debugging.
+
+Excluded operations: POST /auth/login (it would lock out the fuzz account) and
+POST /auth/logout (it revokes the session the fuzzer uses).
+Excluded check: unsupported_method (undeclared methods get 404, or 403
+without the CSRF header, not 405).
+
+Exit code: 0 when Schemathesis finds no failures, otherwise its exit code.
+EOF
+}
+
+MAX_TIME=600
+EXTRA_ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --max-time)
+      [[ "${2:-}" =~ ^[1-9][0-9]{0,5}$ ]] || die "--max-time needs a positive number of seconds (at most 999999)"
+      MAX_TIME="$2"; shift 2 ;;
+    --) shift; EXTRA_ARGS=("$@"); break ;;
+    *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+FUZZ_WEB_PORT="${FUZZ_WEB_PORT:-1266}"
+FUZZ_APP_PORT="${FUZZ_APP_PORT:-1267}"
+INTERNAL_APP_PORT="1261"
+API_URL="http://127.0.0.1:${INTERNAL_APP_PORT}"
+DEV_CTR="${CI_CONTAINERS[0]}"
+
+on_exit() {
+  local rc=$?
+  if [[ "${KEEP_CONTAINERS:-0}" != "1" ]]; then
+    log "removing the CI pod and its volumes"
+    remove_ci_resources
+  else
+    log "KEEP_CONTAINERS=1: CI pod ${CI_POD_NAME} kept"
+  fi
+  exit "${rc}"
+}
+trap on_exit EXIT
+
+TEST_ADMIN_EMAIL="fuzz-admin@example.com"
+TEST_ADMIN_PASSWORD="$(random_secret)"
+TEST_ADMIN_PASSWORD="${TEST_ADMIN_PASSWORD:0:24}"
+export TEST_ADMIN_EMAIL TEST_ADMIN_PASSWORD
+
+log "starting a throwaway CI pod (scripts/ci-strict.sh) on host ports ${FUZZ_WEB_PORT}/${FUZZ_APP_PORT}"
+# Rate limits are raised so the fuzzer measures the API, not the limiter (the limiter has its own adversarial tests).
+# The fuzzer logs in once and never refreshes, so the session must outlive the whole run (setup + MAX_TIME).
+SESSION_TTL_SEC=$((MAX_TIME + 1800))
+KEEP_CONTAINERS=1 WEB_PORT="${FUZZ_WEB_PORT}" APP_PORT="${FUZZ_APP_PORT}" \
+  CI_API_ENV="RATE_LIMIT_MAX=1000000 RATE_LIMIT_IP_MAX=1000000 PDF_EXPORT_LIMIT=1000 JWT_TTL_SEC=${SESSION_TTL_SEC} SESSION_MAX_AGE_SEC=${SESSION_TTL_SEC}" \
+  scripts/ci-strict.sh
+
+log "logging in as ${TEST_ADMIN_EMAIL}"
+SESSION_COOKIE="$(podman exec -e TEST_ADMIN_EMAIL -e TEST_ADMIN_PASSWORD -e API_URL="${API_URL}" "${DEV_CTR}" bun -e '
+  const res = await fetch(`${process.env.API_URL}/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-audit-fitsm": "1" },
+    body: JSON.stringify({ email: process.env.TEST_ADMIN_EMAIL, password: process.env.TEST_ADMIN_PASSWORD }),
+  });
+  const cookie = res.headers.getSetCookie().map((c) => c.split(";")[0]).find((c) => c.startsWith("audit_fitsm_session="));
+  if (!res.ok || !cookie) { console.error(`login failed: ${res.status}`); process.exit(1); }
+  console.log(cookie);
+')"
+[[ -n "${SESSION_COOKIE}" ]] || die "login returned no session cookie"
+export SESSION_COOKIE
+
+# PUT /orgs/{orgId}/users/{userId}/roles on the fuzz admin itself would revoke the fuzzer's own session (a role
+# change revokes the user's sessions, by design), and every later request would get 401. That operation is pointed
+# at a separate viewer account instead; only its userId is fixed, everything else is still fuzzed.
+log "creating the target user for role updates"
+TARGET_PASSWORD="$(random_secret)"
+export TARGET_PASSWORD
+# Secrets go to podman by variable name only, never as values on a command line (visible in /proc/<pid>/cmdline).
+ROLES_TARGET_USER_ID="$(podman exec -e SESSION_COOKIE -e API_URL="${API_URL}" -e TARGET_PASSWORD \
+  "${DEV_CTR}" bun -e '
+  const res = await fetch(`${process.env.API_URL}/orgs/1/users`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-audit-fitsm": "1", cookie: process.env.SESSION_COOKIE },
+    body: JSON.stringify({
+      email: "fuzz-target@example.com",
+      password: process.env.TARGET_PASSWORD.slice(0, 24),
+      displayName: "Fuzz target",
+      roles: ["viewer"],
+    }),
+  });
+  const body = await res.json();
+  if (res.status !== 201 || !Number.isSafeInteger(body.id)) { console.error(`user create failed: ${res.status}`); process.exit(1); }
+  console.log(body.id);
+')"
+[[ "${ROLES_TARGET_USER_ID}" =~ ^[1-9][0-9]*$ ]] || die "could not create the role-update target user"
+
+log "running Schemathesis for up to ${MAX_TIME}s"
+# The cookie belongs to a random-password admin in a pod that is deleted at the end of this run.
+# - The session goes in through Schemathesis' OpenAPI auth config for the spec's `sessionCookie` scheme, not a fixed
+#   Cookie header: a fixed header is also sent on the negative auth cases, which then look like "request without a
+#   session accepted". The CSRF header is not forced either; the spec declares it on every write, so Schemathesis
+#   sends it on valid cases and leaves it out on the cases that test its absence.
+# - The spec is piped in on stdin (the same file the API serves): /openapi.json needs a session outside
+#   development/test, and nothing from the host is mounted.
+# - unsupported_method is excluded: Elysia answers 404 for every unmatched method+path pair (there is no 405 with
+#   Allow), and a non-GET/HEAD/OPTIONS request without x-audit-fitsm is refused with 403 in onRequest, before routing.
+#   A 405 would need a second route matcher ahead of the CSRF guard; the 404/403 answers are deliberate (see
+#   docs/api-surface.md).
+# - Checks are set in schemathesis.toml, not with --checks/--exclude-checks: CLI check flags override every
+#   per-operation setting. All checks run except unsupported_method.
+# - Per-operation config (schemathesis.toml below):
+#   - PUT /orgs/{orgId}/users/{userId}/roles always targets the viewer created above. Its negative_data_rejection
+#     check is off because the fixed userId also replaces the out-of-range userId of negative cases, which then
+#     look like "invalid userId accepted".
+#   - The assessments, details and scope-targets writes take catalog codes (requirementCode, fieldKey, processCode)
+#     that exist only in the database; the spec can only describe their shape, so an unknown code gets the
+#     documented 400 {"error":"Invalid request payload","unknown":{...}}. positive_data_acceptance accepts that 400
+#     for these three operations only; every other check still runs on them.
+set +e
+FUZZ_SESSION="${SESSION_COOKIE#audit_fitsm_session=}" FUZZ_ROLES_USER_ID="${ROLES_TARGET_USER_ID}" \
+  podman run -i --rm --pod "${CI_POD_NAME}" --label "${PROJECT_LABEL}" -e FUZZ_SESSION -e FUZZ_ROLES_USER_ID \
+  --entrypoint sh "${SCHEMATHESIS_IMAGE}" -c '
+    set -eu
+    cat >/tmp/openapi.json
+    cat >/tmp/schemathesis.toml <<EOF
+[auth.openapi.sessionCookie]
+api_key = "\${FUZZ_SESSION}"
+
+[checks]
+unsupported_method.enabled = false
+
+[[operations]]
+include-name = "PUT /orgs/{orgId}/users/{userId}/roles"
+parameters = { "path.userId" = "\${FUZZ_ROLES_USER_ID}" }
+checks.negative_data_rejection.enabled = false
+
+[[operations]]
+include-name = [
+  "PUT /audits/{auditId}/assessments",
+  "PUT /audits/{auditId}/details",
+  "PUT /audits/{auditId}/scope-targets",
+]
+checks.positive_data_acceptance.expected-statuses = ["2xx", "3xx", "400", "401", "403", "404", "409", "429"]
+EOF
+    exec st --config-file /tmp/schemathesis.toml run /tmp/openapi.json "$@"
+  ' schemathesis \
+  --url "${API_URL}" \
+  --exclude-path /auth/login \
+  --exclude-path /auth/logout \
+  --max-time "${MAX_TIME}" \
+  --no-color \
+  "${EXTRA_ARGS[@]}" <apps/api/openapi/openapi.json
+rc=$?
+set -e
+if [[ "${rc}" -eq 0 ]]; then log "fuzzing found no failures"; else warn "fuzzing reported failures (exit ${rc})"; fi
+exit "${rc}"

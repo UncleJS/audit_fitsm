@@ -24,7 +24,9 @@ Route inventory for API v0.1. Base URL: `http://127.0.0.1:1261`. The machine-rea
 - Authentication: session cookie only (`audit_fitsm_session`); bearer tokens are not accepted. See [security-model.md](security-model.md).
 - CSRF: every non-GET/HEAD/OPTIONS request needs header `x-audit-fitsm: 1`.
 - Timestamps are ISO 8601 UTC with `Z`, for example `2026-11-20T14:05:09Z`; date-only fields are `yyyy-MM-dd`. `updatedAt` values carry milliseconds (`2026-11-20T14:05:09.123Z`).
-- Path IDs (`:orgId`, `:auditId`, `:assessmentId`, `:userId`, `:exportId`) must be positive decimal integers; anything else returns `400 {"error":"Invalid request payload"}`.
+- Path IDs (`:orgId`, `:auditId`, `:assessmentId`, `:userId`, `:exportId`) must be positive decimal integers no larger than `9007199254740991` (2^53-1); anything else returns `400 {"error":"Invalid request payload"}`.
+- Names and catalog codes (client and audit names, `displayName`, `requirementCode`, `fieldKey`, `processCode`) are trimmed before the length check: client names and `displayName` keep 2-191 characters, audit names 2-255, codes 1-255. Free text (comments, evidence, notes, detail responses, the conclusion) is at most 20,000 characters, and a note needs a non-whitespace character.
+- A method a path does not support returns `404`, or `403` for a write method without `x-audit-fitsm`; the API does not answer `405`.
 - Request bodies are capped at `MAX_REQUEST_BODY_BYTES` (default 5 MiB); larger bodies return `413 {"error":"Payload too large"}`.
 - Every response except `GET /health` carries `cache-control: no-store`, plus `cross-origin-resource-policy` and `cross-origin-opener-policy: same-origin`.
 - A caller with no role in the org that owns an audit, assessment or export gets `404`, exactly as for a missing record. Members that lack the required role get `403`.
@@ -98,6 +100,8 @@ Behavior notes:
 - `POST /orgs/:orgId/users` with an email that already has an account only grants roles; it never changes the password or name. Every case where the account cannot be added (system admin, member of another client, unrelated account) returns the same `409`. A new email is inserted directly and a duplicate-key error (a concurrent create of the same email) gets the same generic `409`; an existing account is locked by primary key, which avoids a gap-lock deadlock
 - `PUT /orgs/:orgId/users/:userId/roles` only manages users with a membership (active or archived) in that org; for anyone else, and for a missing user, it returns `404 {"error":"Not found"}` (system admins may manage any user)
 - `createOrgUser.roles` takes at most 20 role codes of up to 64 characters; emails are at most 191 characters
+- `POST /clients` with the name of an existing active client returns `409 {"error":"Client already exists"}`
+- `POST /orgs/:orgId/users` and `PUT /orgs/:orgId/users/:userId/roles` return `404 {"error":"Not found"}` for an organisation that does not exist (a system admin passes the role check for any `orgId`; everyone else gets `403`)
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -110,7 +114,7 @@ Behavior notes:
 
 Behavior notes:
 
-- `POST /orgs/:orgId/audits` accepts `certGoalLevel` and applies it to all process targets at creation
+- `POST /orgs/:orgId/audits` accepts `certGoalLevel` (1-4, the seeded target levels; default 3) and applies it to all process targets at creation
 - `auditDate` must be a real calendar date (`yyyy-MM-dd`) with a year from 1900 to 2999
 - creating an audit in an archived org returns `409 {"error":"Organisation is archived"}` to a system admin and `404` to everyone else
 - the workspace returns `version` (and `updatedAt`) per requirement and per detail row, and on the conclusion, to send back as `baseVersion`
@@ -146,6 +150,7 @@ Behavior notes:
 - returns `{ updated, items: [{ requirementCode, updatedAt, version }] }`; `updated` counts rows actually changed
 - the PUT is batched: one locking read of the affected rows, then multi-row writes in chunks of 100
 - the web workspace uses debounced autosave and visible manual save controls for these updates
+- archiving an archived assessment, or restoring an active one, returns `409`
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -169,7 +174,7 @@ Behavior notes:
 
 Behavior notes:
 
-- both accept `bom=0|1` (default `0`); `1` prepends a UTF-8 byte order mark so Excel opens the file as UTF-8; any other value returns `400`
+- both accept `bom=0|1` (default `0`); `1` prepends a UTF-8 byte order mark so Excel opens the file as UTF-8. `true` and `false` are accepted as aliases (any case, surrounding whitespace ignored) and an empty value means `0`; any other value returns `400`
 - the web UI offers an "Excel-compatible CSV (UTF-8 BOM)" checkbox and remembers it in `localStorage`
 
 [↑ Back to TOC](#table-of-contents)
@@ -186,7 +191,7 @@ Behavior notes:
 - details can be edited by normal audit editors while the audit is writable
 - conclusion editing requires lead-auditor-level access
 - `PUT /audits/:auditId/details` items: `{ fieldKey, responseText?, noteText?, baseVersion? }`; returns `{ updated, items: [{ fieldKey, updatedAt, version }] }`
-- `PUT /audits/:auditId/conclusion` body: `{ conclusionText?, baseVersion? }`; returns `{ updated, updatedAt, version }`. A concurrency conflict returns `409 {"error":"Conflict","conflicts":[{ currentVersion }]}`
+- `PUT /audits/:auditId/conclusion` body: `{ conclusionText?, baseVersion? }` (a JSON object; a missing, `null` or non-object body returns `400`); returns `{ updated, updatedAt, version }`. A concurrency conflict returns `409 {"error":"Conflict","conflicts":[{ currentVersion }]}`
 - `GET` details rows and the conclusion include `updatedAt`
 - the web workspace autosaves these fields and also offers `Save details` and `Save conclusion`
 

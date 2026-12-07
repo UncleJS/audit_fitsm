@@ -146,6 +146,7 @@ Containerfile      dev image (UBI 10 minimal + Bun, runs as non-root user app)
 - [docs/security-model.md](docs/security-model.md) - sessions, CSRF, authorization, rate limits and secrets
 - [docs/integration-testing.md](docs/integration-testing.md) - integration and readiness validation
 - [docs/ci-runbook.md](docs/ci-runbook.md) - CI pipeline and troubleshooting
+- [docs/api-fuzzing.md](docs/api-fuzzing.md) - Schemathesis API fuzzing and its first results
 - [docs/ui-date-formatting.md](docs/ui-date-formatting.md) - date, timestamp and UTC policy
 - [docs/ods-operational-mapping.md](docs/ods-operational-mapping.md) - FitSM workbook to database mapping
 - [docs/documentation-style.md](docs/documentation-style.md) - Markdown rules for this repo
@@ -248,7 +249,8 @@ It keeps, unless asked:
 | `health-readiness.sh [basic\|extended\|strict]` | Readiness checks inside the dev container (default `strict`). |
 | `integration-test.sh` | Run the API integration suite inside the dev container. |
 | `adversarial-test.sh` | Run the adversarial suite (hostile values, role/status combinations, state abuse, authn/authz, resource abuse) inside the dev container (`bun run adversarial:test`). `ADVERSARIAL_SKIP_LOGIN_FLOOD=1` skips the login-flood test, which otherwise fills the per-IP login bucket for 15 minutes. |
-| `ci-strict.sh` | Container-first strict CI in a throwaway `audit-fitsm-ci` pod with random credentials; prints API/web/DB logs on failure. |
+| `ci-strict.sh` | Container-first strict CI in a throwaway `audit-fitsm-ci` pod with random credentials; prints API/web/DB logs on failure. `CI_API_ENV="KEY=VALUE ..."` passes extra environment to the dev container (for example `RATE_LIMIT_MAX=1000`). |
+| `fuzz-api.sh [--max-time SECONDS] [-- ARGS]` | Schema-driven API fuzzing with Schemathesis 4.35.0 in a throwaway CI pod (never the dev pod), removed afterwards. `FUZZ_WEB_PORT`/`FUZZ_APP_PORT` (default `1266`/`1267`), `KEEP_CONTAINERS=1` keeps the pod. See [docs/api-fuzzing.md](docs/api-fuzzing.md). |
 | `preflight-ports.sh [--allow-pod NAME] PORT...` | Fail if a host port is in use (ports of the named pod are allowed). |
 | `ports.sh [PORT...]` | Show host listeners and Podman mappings (default `1260 1261 1263`). |
 | `check-secrets.sh` | Fail on committed private keys or hard-coded secret values. |

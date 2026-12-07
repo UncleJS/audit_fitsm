@@ -103,7 +103,9 @@ MARIADB_IMAGE="docker.io/library/mariadb:12.3@sha256:627879448e584e4483ca080e227
 PMA_IMAGE="docker.io/library/phpmyadmin:5.2.3@sha256:fdc649bd0f1aeef696807e6fe26fb727ccb82aea8505cf2740719b0132ab4fcd"
 BUN_IMAGE="docker.io/oven/bun:1.2.22@sha256:66ba69deede44e3af5dc542def218fdb3bcad2205900ea761dc5623bf973d2df"
 UBI_IMAGE="registry.access.redhat.com/ubi10/ubi-minimal:10.3-1795196920@sha256:d63890a635f8f19177bce1775f74f587a47f4456844f1392456c4e3673a48753"
-BASE_IMAGES=("${MARIADB_IMAGE}" "${PMA_IMAGE}" "${BUN_IMAGE}" "${UBI_IMAGE}")
+# API fuzzer used by scripts/fuzz-api.sh (pulled on demand; removed by uninstall.sh like the other base images).
+SCHEMATHESIS_IMAGE="docker.io/schemathesis/schemathesis:4.35.0@sha256:ea0be63919ce3aec1fb4b1a3d26e20981af9696271b71cf23f37e3a7acd7339e"
+BASE_IMAGES=("${MARIADB_IMAGE}" "${PMA_IMAGE}" "${BUN_IMAGE}" "${UBI_IMAGE}" "${SCHEMATHESIS_IMAGE}")
 
 # --- Podman secrets (random values, created by install.sh) ---
 DB_PASSWORD_SECRET="${PROJECT_PREFIX}-db-password"
@@ -285,6 +287,14 @@ copy_workbook_into() {
 
 remove_container_file() {
   podman exec "$1" rm -f "$2" >/dev/null 2>&1 || true
+}
+
+# Removes the throwaway CI pod (scripts/ci-strict.sh, scripts/fuzz-api.sh): containers, pod, volumes and secrets.
+remove_ci_resources() {
+  podman rm -f -v "${CI_CONTAINERS[@]}" >/dev/null 2>&1 || true
+  podman pod rm -f "${CI_POD_NAME}" >/dev/null 2>&1 || true
+  podman volume rm -f "${CI_VOLUMES[@]}" >/dev/null 2>&1 || true
+  podman secret rm "${CI_SECRETS[@]}" >/dev/null 2>&1 || true
 }
 
 print_urls() {

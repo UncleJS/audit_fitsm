@@ -548,6 +548,29 @@ const main = async (): Promise<void> => {
     });
     expectStatus(res, 400, "string certGoalLevel");
   });
+  await check(
+    "A",
+    "certGoalLevel 5 (no such target level) -> 400 validation error, not a database reference error",
+    async () => {
+      const created = await api("POST", `/orgs/${orgA}/audits`, {
+        session: adminSession,
+        body: { name: `ADV goal five ${stamp}`, auditDate: "2026-12-07", certGoalLevel: 5 },
+      });
+      expectStatus(created, 400, "create audit with certGoalLevel 5");
+      if (!created.text.includes("Invalid audit payload")) {
+        fail(`expected the payload validation error, got ${describe(created)}`);
+      }
+      const updated = await api("PUT", `/audits/${auditWork}/scope-targets`, {
+        session: adminSession,
+        body: { items: [{ processCode: processCodes[0], certGoalLevel: 5, scopeCode: "IN_SCOPE" }] },
+      });
+      expectStatus(updated, 400, "scope target with certGoalLevel 5");
+    },
+  );
+  await check("A", "client name of one astral character (2 UTF-16 units, 1 code point) -> 400", async () => {
+    const res = await api("POST", "/clients", { session: adminSession, body: { name: "\u{1F600}" } });
+    expectStatus(res, 400, "one-emoji client name");
+  });
   await check("A", "items as object -> 400", async () => {
     const res = await api("PUT", `/audits/${auditWork}/assessments`, {
       session: adminSession,
@@ -580,6 +603,32 @@ const main = async (): Promise<void> => {
     expectStatus(res, 400, "192-char email");
   });
 
+  // Found by Schemathesis: as a system admin (who passes the org role check for any orgId) these used to reach the
+  // INSERT, fail the organizations foreign key and answer 400 "Invalid reference or value in request".
+  await check("A", "system admin POST /orgs/:missingOrg/users -> 404, no user created", async () => {
+    const email = emailFor("a.missingorg");
+    const res = await api("POST", "/orgs/999999999/users", {
+      session: adminSession,
+      body: { email, password: USER_PASSWORD, displayName: "Adv missing org", roles: ["viewer"] },
+    });
+    expectNoLeak(res, "missing org create");
+    expectStatus(res, 404, "missing org create");
+    const again = await api("POST", `/orgs/${orgA}/users`, {
+      session: adminSession,
+      body: { email, password: USER_PASSWORD, displayName: "Adv missing org", roles: ["viewer"] },
+    });
+    expectStatus(again, 201, "same email in a real org");
+    if (again.json?.existingUser !== false) fail("the missing-org request created the account");
+  });
+  await check("A", "system admin PUT /orgs/:missingOrg/users/:id/roles -> 404", async () => {
+    const userId = await createUser(orgA, "a.missingorgroles", ["viewer"]);
+    const res = await api("PUT", `/orgs/999999999/users/${userId}/roles`, {
+      session: adminSession,
+      body: { roles: ["viewer"] },
+    });
+    expectNoLeak(res, "missing org roles");
+    expectStatus(res, 404, "missing org roles");
+  });
   // ================================================================ B. role x status x operation
   // Expected table, derived from rbac.ts (viewer < auditor < lead_auditor < org_admin < system_admin),
   // support.ts canAccessAudit and routes/audits.ts + routes/exports.ts:
@@ -737,6 +786,12 @@ const main = async (): Promise<void> => {
     expectOk(second, "empty conclusion body");
     const res = await api("GET", `/audits/${auditWork}/conclusion`, { session: adminSession });
     if (res.json?.conclusion_text !== "c1") fail(`conclusion became ${JSON.stringify(res.json?.conclusion_text)}`);
+  });
+  await check("D", "conclusion PUT with a JSON null or non-object body -> 400", async () => {
+    for (const rawBody of ["null", "[]", '"text"', "1"]) {
+      const res = await api("PUT", `/audits/${auditWork}/conclusion`, { session: adminSession, rawBody });
+      expectStatus(res, 400, `conclusion body ${rawBody}`);
+    }
   });
 
   await check("D", "assessment baseVersion stale -> 409 with conflicts, nothing written", async () => {

@@ -58,11 +58,11 @@ export default function NewAuditSheet({
             value={form.certGoalLevel}
             onChange={(event) => form.setCertGoalLevel(event.target.value)}
           >
-            <option value="1">1 - Initial</option>
+            {/* Same levels and labels as the seeded target_levels table (db/migrations/0003_fitsm_refs.sql). */}
+            <option value="1">1 - Ad-hoc / Initial</option>
             <option value="2">2 - Repeatable / Partial</option>
             <option value="3">3 - Defined / Complete</option>
-            <option value="4">4 - Managed / Quantitatively Controlled</option>
-            <option value="5">5 - Optimizing</option>
+            <option value="4">4 - Managed / Aligned</option>
           </select>
         </div>
         <div className="grid gap-2">

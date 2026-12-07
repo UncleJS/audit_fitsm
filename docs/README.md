@@ -31,6 +31,7 @@ Index of the project documentation pages. The project overview, lifecycle script
 ## Operational docs
 
 - [ci-runbook.md](ci-runbook.md) - CI pipeline, failure classes and rerun guidance
+- [api-fuzzing.md](api-fuzzing.md) - Schemathesis fuzzing with `scripts/fuzz-api.sh`, exclusions and first results
 
 Schema reference: the SQL migrations in [`db/migrations/`](../db/migrations) are the source of truth for tables and reporting views.
 

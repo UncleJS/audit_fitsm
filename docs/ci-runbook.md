@@ -48,7 +48,7 @@ flowchart LR
   static --> strict
 ```
 
-`scripts/ci-strict.sh` generates random DB, JWT and admin credentials per run as `audit-fitsm-ci-*` Podman secrets, and removes the pod, containers, volumes and secrets afterwards unless `KEEP_CONTAINERS=1`.
+`scripts/ci-strict.sh` generates random DB, JWT and admin credentials per run as `audit-fitsm-ci-*` Podman secrets, and removes the pod, containers, volumes and secrets afterwards unless `KEEP_CONTAINERS=1`. `CI_API_ENV="KEY=VALUE ..."` passes extra environment variables to the dev container (for example `RATE_LIMIT_MAX=1000`). `scripts/fuzz-api.sh` uses it to raise the rate limits for API fuzzing; see [api-fuzzing.md](api-fuzzing.md).
 
 [↑ Back to TOC](#table-of-contents)
 

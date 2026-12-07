@@ -17,7 +17,8 @@ case "${1:-}" in
   "") ;;
   -h|--help)
     printf 'Usage: scripts/ci-strict.sh\n\nEnv: APP_PORT (1261), WEB_PORT (1260), TEST_ADMIN_EMAIL,\n'
-    printf '     TEST_ADMIN_PASSWORD (random if unset), KEEP_CONTAINERS=1 to keep the pod.\n'
+    printf '     TEST_ADMIN_PASSWORD (random if unset), KEEP_CONTAINERS=1 to keep the pod,\n'
+    printf '     CI_API_ENV="KEY=VALUE ..." extra env for the dev container (e.g. RATE_LIMIT_MAX=1000).\n'
     exit 0
     ;;
   *) printf "Unknown option: %s\n" "$1" >&2; exit 2 ;;
@@ -56,13 +57,15 @@ CI_JWT_SECRET="${CI_SECRETS[2]}"
 # (repo-root .xlsx, else .ods) is podman cp'd in. Without either, the catalog comes from the seed migrations only.
 FITSM_ODS_PATH="${FITSM_ODS_PATH:-}"
 
-remove_ci_resources() {
-  podman rm -f -v "${DEV_CTR}" "${DB_CTR}" >/dev/null 2>&1 || true
-  podman pod rm -f "${CI_POD}" >/dev/null 2>&1 || true
-  podman volume rm -f "${DEV_VOLUME}" "${DB_VOLUME}" "${BUN_CACHE_VOLUME}" \
-    "${EXPORTS_VOLUME}" "${BACKUPS_VOLUME}" >/dev/null 2>&1 || true
-  podman secret rm "${CI_DB_PASSWORD_SECRET}" "${CI_DB_ROOT_SECRET}" "${CI_JWT_SECRET}" >/dev/null 2>&1 || true
-}
+# Extra KEY=VALUE environment for the dev container (space separated), e.g. raised rate limits for fuzz-api.sh.
+CI_API_ENV_ARGS=()
+read -r -a CI_API_ENV_PAIRS <<<"${CI_API_ENV:-}"
+for pair in "${CI_API_ENV_PAIRS[@]}"; do
+  [[ "${pair}" =~ ^[A-Z][A-Z0-9_]*=[A-Za-z0-9._:/,-]*$ ]] || die "CI_API_ENV: invalid entry '${pair}'"
+  CI_API_ENV_ARGS+=(-e "${pair}")
+done
+
+# remove_ci_resources (scripts/common.sh) removes the containers, pod, volumes and secrets named above.
 
 on_exit() {
   local rc=$?
@@ -133,6 +136,7 @@ podman run -d --name "${DEV_CTR}" \
   -e APP_PORT="${INTERNAL_APP_PORT}" \
   -e EXPORTS_DIR=/workspace/data/exports \
   -e BACKUPS_DIR=/workspace/data/backups \
+  "${CI_API_ENV_ARGS[@]}" \
   --secret "${CI_DB_PASSWORD_SECRET},type=env,target=DB_PASSWORD" \
   --secret "${CI_JWT_SECRET},type=env,target=JWT_SECRET" \
   -v "${DEV_VOLUME}:/workspace/.dev-volume:Z,U" \
@@ -154,7 +158,8 @@ done
 
 printf "[ci] running migrations/bootstrap/import\n"
 podman exec "${DEV_CTR}" bun run --cwd /workspace/apps/api db:migrate
-podman exec -e BOOTSTRAP_ADMIN_PASSWORD="${TEST_ADMIN_PASSWORD}" "${DEV_CTR}" \
+# Passed by name, so the password never appears on a command line.
+BOOTSTRAP_ADMIN_PASSWORD="${TEST_ADMIN_PASSWORD}" podman exec -e BOOTSTRAP_ADMIN_PASSWORD "${DEV_CTR}" \
   bun run --cwd /workspace/apps/api bootstrap:admin -- \
   "${TEST_ADMIN_EMAIL}" \
   "" \

@@ -127,6 +127,15 @@ export const createOrAttachOrgUser = async (
   return { userId: targetUserId, existingUser: existingUserId !== null };
 };
 
+/**
+ * Whether the org row exists (archived or not). A system admin passes the org role check for any orgId, so without
+ * this a missing org would reach the INSERT and fail its foreign key (a generic 400) instead of answering 404.
+ */
+const orgExists = async (orgId: number): Promise<boolean> => {
+  const [rows] = await db.query<RowDataPacket[]>("SELECT id FROM organizations WHERE id = ? LIMIT 1", [orgId]);
+  return rows.length > 0;
+};
+
 export const registerOrgRoutes = (app: AppBase): AppBase =>
   app
     .get("/clients", async ({ auth, set }) => {
@@ -297,6 +306,10 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
         set.status = 400;
         return { error: "Invalid user payload", details: parsed.error.flatten() };
       }
+      if (!(await orgExists(orgId))) {
+        set.status = 404;
+        return notFound;
+      }
 
       const payload = parsed.data;
       const requestedRoles = Array.from(new Set(payload.roles));
@@ -370,6 +383,10 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
       if (!parsed.success) {
         set.status = 400;
         return { error: "Invalid roles payload", details: parsed.error.flatten() };
+      }
+      if (!(await orgExists(orgId))) {
+        set.status = 404;
+        return notFound;
       }
 
       const roleCodesRequested = Array.from(new Set(parsed.data.roles));
