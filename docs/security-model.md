@@ -10,6 +10,7 @@ How Audit FitSM authenticates browsers, protects writes, authorizes org roles, l
   - [Login](#login)
   - [Refresh and expiry](#refresh-and-expiry)
   - [Logout](#logout)
+  - [Password change and reset](#password-change-and-reset)
   - [Request flow](#request-flow)
 - [CSRF protection](#csrf-protection)
 - [Authorization](#authorization)
@@ -53,6 +54,21 @@ Browser sessions are cookie-only. The cookie `audit_fitsm_session` carries a sig
 
 [↑ Back to TOC](#table-of-contents)
 
+### Password change and reset
+
+- `PUT /me/password` (the Account page) needs the current password. Passwords are 8 to 1024 characters (Unicode code points) and are stored as argon2id hashes, as at account creation. The new password must differ from the current one.
+- A wrong current password answers `400 {"error":"Current password is incorrect"}`. An account without a local password is checked against the same dummy argon2id hash login uses, so it answers the same, in about the same time. Each attempt is counted up front in the login buckets for the account's email (per email and source, and across all sources), so someone holding a stolen session gets no more guesses than the login form gives, and those guesses also count against signing in from that source. A correct current password refunds the attempt.
+- The change increments `token_version`, which ends every other session of the account (other browsers, copied cookies). The session that made the change is kept: it gets a new cookie with the new token version and its original `authTime`, so its absolute lifetime does not grow. This is safe because the caller just proved the current password, and it avoids an extra sign-in (and an extra login attempt) right after a change. A token without `authTime` is not renewed; its cookie is cleared. The update is conditional on the token version and the verified hash, so a concurrent logout, role change or reset wins and the change returns `409`.
+- `PUT /orgs/:orgId/users/:userId/password` lets an admin set a new temporary password, and ends every session of the target. A system admin may reset anyone except system administrators (including other system admins) and themselves. An org admin may reset a user only if the user has an active role in that org (an archived membership is not enough), is not a system administrator, and has no active role in an org where the caller is not org admin. A user outside the org (or missing) gets `404`, the same as the roles `PUT`. Every other denial gives a caller who is not a system admin the same `403 {"error":"You cannot reset this user's password"}`, so the answer does not reveal whether the target is a system administrator or has roles in another client; the precise reason goes to the `[security]` log. The target account must be active and sign in with a local password, otherwise `409`. Self-service always goes through `PUT /me/password`, so the current password is needed.
+- The reset checks the caller against the database, not only the session: the caller's `token_version` must still match the session's (otherwise `409`) and the caller's current memberships must still make it org admin of the org. All checks run once without locks before the new password is hashed, so a denied request costs no argon2id hash, and again inside the write transaction after locking the caller and target user rows in id order and then their memberships. A caller who loses org admin (or is signed out) while the request runs therefore cannot finish the reset.
+- `GET /orgs/:orgId/users` returns `can_reset_password` per user under the same rule and account checks, so the UI offers the reset only where it can succeed.
+- Login validates the password with the same measure as every path that sets one (1 to 1024 Unicode code points), so any password that can be set can also be used to sign in.
+- `users.password_changed_UTC` (UTC, `UTC_TIMESTAMP(3)`) and `users.password_changed_by` record the last change and who made it (migration `0020`). `GET /me` returns it as `passwordChangedAt`. The bootstrap script also sets `password_changed_UTC` when it (re)hashes the admin password, with `password_changed_by` `NULL`. Until migration `0020` has run, `GET /me` returns `passwordChangedAt: null` and changes and resets still work without recording the time; `PUT /me/password` answers `503` if the older `token_version` migration is missing, because it could not end the other sessions.
+- Known limitation: if the web UI's background session refresh is in flight with the old cookie while the password is changed, that refresh is answered `401` and the tab is signed out; the user signs in again with the new password.
+- Both endpoints write one log line per event to the API's stdout, in UTC: `[security] <ISO 8601> password_changed|password_change_failed|password_change_rate_limited|password_reset|password_reset_denied` with user IDs, the org and the status. Passwords, hashes and emails are never logged.
+
+[↑ Back to TOC](#table-of-contents)
+
 ### Request flow
 
 ```mermaid
@@ -90,7 +106,14 @@ Each request checks the JWT's token version against `users.token_version`, then 
 
 - Non-system-admin users belong to one client (org); cross-client assignment returns `409`.
 - The `system_admin` role cannot be assigned through org endpoints, and an org admin cannot reset or demote a system admin.
+- Admin password resets follow the rule in [Password change and reset](#password-change-and-reset); no one can reset a system administrator's password through the API.
 - Completed audits are read-only for roles below lead auditor.
+
+[↑ Back to TOC](#table-of-contents)
+
+### Existence oracles
+
+A caller with no role in the org that owns an audit, assessment or export gets `404`, exactly as for a missing record. The user endpoints work the same way: the roles `PUT` and the admin password reset answer `404 {"error":"Not found"}` both for a missing user and for a user without a membership in that org, so they cannot be used to probe user IDs. `POST /orgs/:orgId/users` answers the same `409` for every account that cannot be added, so it does not reveal whether an email is registered elsewhere.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -107,6 +130,7 @@ Each request checks the JWT's token version against `users.token_version`, then 
   - per email address across all IPs: `LOGIN_RATE_LIMIT_EMAIL_GLOBAL_MAX` failed attempts (default `100`), as a brute-force backstop.
   - Emails are trimmed and lowercased for these keys. A successful login clears the email-and-IP bucket and does not count against the global email cap, so failing against someone else's email from one address cannot lock that user out from other addresses.
   - A successful login stores the client source (IPv4 address, or IPv6 /64) as trusted for that user for `LOGIN_TRUSTED_SOURCE_RETENTION_DAYS` (default `90`). The source is HMAC-hashed first. Trusted sources are not blocked by the global per-email backstop, so an attacker rotating IPs cannot lock the owner out; they still face the per-IP and per-(email, IP) limits. Untrusted sources stay blocked.
+  - Wrong current passwords on `PUT /me/password` count in the same per-email buckets as failed logins (not in the per-IP login bucket, which only `POST /auth/login` uses).
   - The login buckets count IPv6 clients per /64 prefix (IPv4 per address), the same unit trust is granted on, so rotating addresses inside a /64 does not give fresh login buckets.
 - Storage: the login buckets and the per-user PDF export buckets are kept in MariaDB (`rate_limit_buckets`, `login_trusted_sources`; migration `0018`). Keys are stored only as HMAC-SHA256 hashes keyed with `JWT_SECRET`. They persist across API restarts and are shared between instances. A database error fails closed (the request is not allowed through). Expired rows are purged every `RATE_LIMIT_PURGE_INTERVAL_SEC` (default `300`). Rotating `JWT_SECRET` resets all buckets and trusted sources. The global per-request limiter above stays in memory, per instance.
 - Exceeding a limit returns `429`.

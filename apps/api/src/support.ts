@@ -8,6 +8,7 @@ import { z } from "zod";
 import { config } from "./config";
 import { rowsToCsv } from "./csv";
 import { getDb, isDuplicateKeyError, type Queryable, withTransaction } from "./db";
+import { passwordText } from "./password-policy";
 import { contentDispositionAttachment, resolveExportPath, safeFileSegment } from "./paths";
 import { buildAuditPdfReport } from "./pdf-report";
 import { clientAddress } from "./rate-limit";
@@ -57,6 +58,7 @@ export const corsAllowedOrigins = new Set(config.cors.allowedOrigins);
 // Only successful schema lookups are cached. A failed lookup is forgotten so a transient DB error cannot
 // permanently disable session revocation or audit events.
 let tokenVersionColumnExistsPromise: Promise<boolean> | null = null;
+let passwordChangedColumnsExistPromise: Promise<boolean> | null = null;
 const tableExistsPromiseByName = new Map<string, Promise<boolean>>();
 
 export const swaggerCsp = [
@@ -113,6 +115,31 @@ export const hasTokenVersionColumn = async (): Promise<boolean> => {
   }
 
   return tokenVersionColumnExistsPromise;
+};
+
+/**
+ * Whether migration 0020 (users.password_changed_UTC and password_changed_by) has run. Cached like
+ * hasTokenVersionColumn: only a successful lookup is kept, and a DB error rejects.
+ */
+export const hasPasswordChangedColumns = async (): Promise<boolean> => {
+  if (!passwordChangedColumnsExistPromise) {
+    const pending = db
+      .query<RowDataPacket[]>(
+        `SELECT COUNT(*) AS found
+         FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = ?
+           AND TABLE_NAME = 'users'
+           AND COLUMN_NAME IN ('password_changed_UTC', 'password_changed_by')`,
+        [config.db.database],
+      )
+      .then(([rows]) => Number(rows[0]?.found) === 2);
+    passwordChangedColumnsExistPromise = pending;
+    pending.catch(() => {
+      if (passwordChangedColumnsExistPromise === pending) passwordChangedColumnsExistPromise = null;
+    });
+  }
+
+  return passwordChangedColumnsExistPromise;
 };
 
 export const buildOrgRoles = (roleRows: RowDataPacket[]): Record<string, string[]> => {
@@ -341,7 +368,9 @@ const codeText = z.string().trim().min(1).max(MAX_NAME_TEXT);
 
 export const loginSchema = z.object({
   email: z.string().email().max(MAX_EMAIL),
-  password: z.string().min(1).max(1024),
+  // Same measure (code points) and maximum as every path that sets a password, so any password that can be set
+  // can also be used to sign in.
+  password: passwordText(1),
 });
 
 /**
@@ -384,7 +413,7 @@ export const updateStatusSchema = z.object({
 
 export const createOrgUserSchema = z.object({
   email: z.string().email().max(MAX_EMAIL),
-  password: z.string().min(8).max(1024),
+  password: passwordText(),
   displayName: trimmedName(191),
   roles: z.array(z.string().min(1).max(MAX_ROLE_CODE)).min(1).max(MAX_ROLES_PER_REQUEST),
 });
@@ -392,6 +421,15 @@ export const createOrgUserSchema = z.object({
 export const updateOrgUserRolesSchema = z.object({
   roles: z.array(z.string().min(1).max(MAX_ROLE_CODE)).min(0).max(MAX_ROLES_PER_REQUEST),
 });
+
+/**
+ * Writes one security event to the API log (stdout), in UTC: `[security] <ISO 8601> <event> key=value ...`.
+ * Only IDs and outcomes are logged, never passwords, hashes or email addresses.
+ */
+export const logSecurityEvent = (event: string, fields: Record<string, number | string | boolean | null>): void => {
+  const pairs = Object.entries(fields).map(([key, value]) => `${key}=${value === null ? "-" : String(value)}`);
+  console.info(`[security] ${new Date().toISOString()} ${event}${pairs.length ? ` ${pairs.join(" ")}` : ""}`);
+};
 
 /** Largest value of the INT UNSIGNED row_version columns. */
 export const MAX_ROW_VERSION = 4_294_967_295;

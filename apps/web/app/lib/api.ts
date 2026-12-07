@@ -12,6 +12,8 @@ export type MeResponse = {
   sessionExpiresAt?: string | null;
   /** ISO-8601 UTC hard end of the session: refreshing cannot extend it past this instant. */
   sessionMaxExpiresAt?: string | null;
+  /** ISO-8601 UTC time of the last password change or admin reset; null if never changed. */
+  passwordChangedAt?: string | null;
 };
 
 export const apiBaseUrl = (): string => {

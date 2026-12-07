@@ -2,7 +2,8 @@
 // Copyright (C) 2026 UncleJS
 
 import { UserPlus } from "lucide-react";
-import type { FormEvent } from "react";
+import { type FormEvent, useState } from "react";
+import { MIN_PASSWORD_LENGTH, newPasswordError } from "../../lib/password-policy";
 import { decodeHtmlEntities } from "../../lib/text-format";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -17,7 +18,77 @@ type OrgUser = {
   is_active: boolean;
   has_active_org_roles: boolean;
   roles: string[];
+  /** Computed by the API with the same rule as the reset endpoint. */
+  can_reset_password?: boolean;
 };
+
+/** Inline form for an admin password reset: new temporary password and confirmation, checked like the API. */
+function ResetPasswordForm({
+  user,
+  resetUserPassword,
+  onDone,
+}: {
+  user: OrgUser;
+  resetUserPassword: (userId: number, newPassword: string) => Promise<boolean>;
+  onDone: () => void;
+}) {
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const email = decodeHtmlEntities(user.email);
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const problem = newPasswordError(newPassword, confirmPassword);
+    setError(problem);
+    if (problem) return;
+    setSubmitting(true);
+    try {
+      if (await resetUserPassword(user.id, newPassword)) onDone();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <form onSubmit={submit} className="grid gap-2" noValidate>
+      <input
+        aria-label={`New temporary password for ${email}`}
+        type="password"
+        autoComplete="new-password"
+        placeholder="New temporary password"
+        value={newPassword}
+        onChange={(event) => setNewPassword(event.target.value)}
+        minLength={MIN_PASSWORD_LENGTH}
+        required
+      />
+      <input
+        aria-label={`Confirm the new temporary password for ${email}`}
+        type="password"
+        autoComplete="new-password"
+        placeholder="Confirm password"
+        value={confirmPassword}
+        onChange={(event) => setConfirmPassword(event.target.value)}
+        minLength={MIN_PASSWORD_LENGTH}
+        required
+      />
+      {error ? (
+        <p role="alert" className="text-xs text-danger-fg">
+          {error}
+        </p>
+      ) : null}
+      <div className="flex gap-2">
+        <Button type="submit" size="sm" variant="danger" disabled={submitting}>
+          {submitting ? "Resetting…" : "Set password"}
+        </Button>
+        <Button type="button" size="sm" variant="ghost" onClick={onDone} disabled={submitting}>
+          Cancel
+        </Button>
+      </div>
+    </form>
+  );
+}
 
 export default function UsersTab({
   clientControls,
@@ -53,8 +124,10 @@ export default function UsersTab({
     setRoleEditsByUserId: (update: (prev: Record<string, string[]>) => Record<string, string[]>) => void;
     saveUserRoles: (userId: number) => void;
     archiveUserInClient: (userId: number) => void;
+    resetUserPassword: (userId: number, newPassword: string) => Promise<boolean>;
   };
 }) {
+  const [resetUserId, setResetUserId] = useState<number | null>(null);
   return (
     <div className="grid gap-4">
       <div className="grid gap-4 xl:grid-cols-[minmax(0,320px)_1fr]">
@@ -259,6 +332,24 @@ export default function UsersTab({
                               >
                                 Archive in client
                               </Button>
+                              {user.can_reset_password && resetUserId !== user.id ? (
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  aria-label={`Reset password for ${decodeHtmlEntities(user.email)}`}
+                                  onClick={() => setResetUserId(user.id)}
+                                  disabled={saving}
+                                >
+                                  Reset password
+                                </Button>
+                              ) : null}
+                              {user.can_reset_password && resetUserId === user.id ? (
+                                <ResetPasswordForm
+                                  user={user}
+                                  resetUserPassword={userTable.resetUserPassword}
+                                  onDone={() => setResetUserId(null)}
+                                />
+                              ) : null}
                             </div>
                           </td>
                         </tr>

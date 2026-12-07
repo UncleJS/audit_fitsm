@@ -50,10 +50,11 @@ Route inventory for API v0.1. Base URL: `http://127.0.0.1:1261`. The machine-rea
 
 ## Auth
 
-- `POST /auth/login` - body `{ email, password }`; sets the cookie and returns `{ ok: true, expiresInSec }`
+- `POST /auth/login` - body `{ email, password }` (`password` 1-1024 characters, counted as Unicode code points like every password that can be set); sets the cookie and returns `{ ok: true, expiresInSec }`
 - `POST /auth/refresh` - re-issues the cookie; returns `{ ok: true, expiresInSec }`
 - `POST /auth/logout` - clears the cookie, revokes all sessions of the user and sends `Clear-Site-Data: "cookies", "storage", "cache"`
-- `GET /me` - current user and roles, plus `sessionExpiresAt` and `sessionMaxExpiresAt`
+- `GET /me` - current user and roles, plus `sessionExpiresAt`, `sessionMaxExpiresAt` and `passwordChangedAt` (UTC, or `null` if the password was never changed)
+- `PUT /me/password` - body `{ currentPassword, newPassword }`; changes your own password and returns `{ ok: true, sessionKept, expiresInSec }` with a new session cookie
 
 Behavior notes:
 
@@ -61,6 +62,9 @@ Behavior notes:
 - login is rate limited per 15 minutes: per IP (30, IPv6 counted per /64), per email from one IP (10 failed), and per email across all IPs (100 failed); a source that signed in successfully before stays trusted for `LOGIN_TRUSTED_SOURCE_RETENTION_DAYS` and is not blocked by the per-email cap across IPs
 - sessions have an absolute lifetime of `SESSION_MAX_AGE_SEC` (default 12 hours) from login; a refreshed token never expires later than that, and a refresh at or past it returns `401` and clears the cookie
 - tokens issued before this limit existed (no `authTime` claim) work until their own expiry but cannot be refreshed
+- `PUT /me/password` checks, in order: session (`401`), payload (`400`: `currentPassword` 1-1024 characters, `newPassword` 8-1024 characters, counted as Unicode code points like OpenAPI `maxLength`), `newPassword` different from `currentPassword` (`400`), the failed-login buckets of the account's email (`429` with `retry-after`), then the current password (`400 {"error":"Current password is incorrect"}`). It answers `503` if the database lacks the `token_version` migration. A wrong current password answers `400`, not `401`, because the session itself is still valid
+- a wrong current password counts as a failed login for the account's email (per email and source, and across all sources); a correct one clears the email-and-source bucket, as a successful login does
+- a successful change stores an argon2id hash and increments `token_version`, which ends every other session of the account. The calling session gets a new cookie with the new token version and the original login time, so it stays signed in without a longer lifetime (`sessionKept: true`). A token without `authTime` gets its cookie cleared instead (`sessionKept: false`). If the account changed meanwhile (logout elsewhere, role change, admin reset), the change is not applied and the API returns `409`
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -91,12 +95,15 @@ Behavior notes:
 - `GET /orgs/:orgId/users`
 - `POST /orgs/:orgId/users`
 - `PUT /orgs/:orgId/users/:userId/roles`
+- `PUT /orgs/:orgId/users/:userId/password` - body `{ newPassword }`; sets a new temporary password and returns `{ ok: true, userId }`
 
 Behavior notes:
 
 - non-system-admin users are client-scoped (single org); cross-client assignment returns `409`
 - the `system_admin` role cannot be assigned through org-scoped endpoints
 - an org admin cannot reset the password of, or demote, a system admin
+- `PUT /orgs/:orgId/users/:userId/password` checks in the same order as the roles `PUT`: session (`401`), org admin of `:orgId` (`403`), payload (`400`, `newPassword` 8-1024 characters), organisation exists (`404`), then the caller and the target against the database. The caller's session must still be current (`token_version`) and its stored memberships must still make it org admin of `:orgId`, otherwise `409`. A missing user, or (for an org admin) a user without a membership in `:orgId`, gets `404 {"error":"Not found"}`. Then `403` for your own account, for any system administrator (also when the caller is one), and, for an org admin, for a user with no active role in `:orgId` or with an active role in a client the caller does not administer. Callers who are not system admins get one message for every `403`: `{"error":"You cannot reset this user's password"}`; system admins get the precise reason. An inactive user or one without a local password gets `409`. These checks run before hashing and again under row locks in the write transaction. A successful reset stores an argon2id hash, records `password_changed_UTC` and who did it, and ends every session of the user
+- `GET /orgs/:orgId/users` returns `can_reset_password` per user, computed with the same rule and account checks, so the UI shows the reset action only where it would succeed
 - `POST /orgs/:orgId/users` with an email that already has an account only grants roles; it never changes the password or name. Every case where the account cannot be added (system admin, member of another client, unrelated account) returns the same `409`. A new email is inserted directly and a duplicate-key error (a concurrent create of the same email) gets the same generic `409`; an existing account is locked by primary key, which avoids a gap-lock deadlock
 - `PUT /orgs/:orgId/users/:userId/roles` only manages users with a membership (active or archived) in that org; for anyone else, and for a missing user, it returns `404 {"error":"Not found"}` (system admins may manage any user)
 - `createOrgUser.roles` takes at most 20 role codes of up to 64 characters; emails are at most 191 characters

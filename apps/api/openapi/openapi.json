@@ -185,6 +185,45 @@
         "type": "string",
         "enum": ["system_admin", "org_admin", "lead_auditor", "auditor", "viewer"],
         "description": "A role code from GET /roles; any other code returns 400, and system_admin cannot be assigned through the org endpoints (403)"
+      },
+      "Password": {
+        "type": "string",
+        "minLength": 8,
+        "maxLength": 1024,
+        "description": "8-1024 characters (Unicode code points)"
+      },
+      "PasswordChangeOk": {
+        "type": "object",
+        "required": ["ok", "sessionKept"],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "enum": [true]
+          },
+          "sessionKept": {
+            "type": "boolean",
+            "description": "true: this session got a new cookie and stays signed in; false (a token issued before authTime existed): the cookie is cleared and the user signs in again"
+          },
+          "expiresInSec": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Lifetime of the new cookie; present when sessionKept is true"
+          }
+        }
+      },
+      "PasswordResetOk": {
+        "type": "object",
+        "required": ["ok", "userId"],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "enum": [true]
+          },
+          "userId": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
       }
     },
     "parameters": {
@@ -249,6 +288,23 @@
             }
           }
         }
+      },
+      "TooManyRequests": {
+        "description": "Rate limit exceeded; retry after Retry-After seconds",
+        "headers": {
+          "Retry-After": {
+            "schema": {
+              "type": "integer"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
       }
     }
   },
@@ -302,7 +358,8 @@
                   "password": {
                     "type": "string",
                     "minLength": 1,
-                    "maxLength": 1024
+                    "maxLength": 1024,
+                    "description": "1-1024 characters (Unicode code points), the same measure as every password that can be set"
                   }
                 }
               }
@@ -425,6 +482,11 @@
                       "type": ["string", "null"],
                       "format": "date-time",
                       "description": "Absolute session end (login + SESSION_MAX_AGE_SEC) in UTC, ISO 8601 with Z; refresh cannot extend past it"
+                    },
+                    "passwordChangedAt": {
+                      "type": ["string", "null"],
+                      "format": "date-time",
+                      "description": "Last password change or admin reset in UTC, ISO 8601 with Z and milliseconds; null if the password was never changed"
                     }
                   }
                 }
@@ -433,6 +495,107 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/me/password": {
+      "put": {
+        "summary": "Change your own password",
+        "description": "Verifies currentPassword, stores newPassword (argon2id) and ends every other session of the account. This session stays signed in with a new cookie that keeps the original login time. Wrong current passwords count against the same buckets as failed logins for the account's email.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["currentPassword", "newPassword"],
+                "properties": {
+                  "currentPassword": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  },
+                  "newPassword": {
+                    "$ref": "#/components/schemas/Password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Password changed; other sessions revoked",
+            "headers": {
+              "Set-Cookie": {
+                "description": "The renewed session cookie, or a cleared cookie when sessionKept is false",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasswordChangeOk"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid payload, newPassword equal to currentPassword, or the current password is incorrect",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Missing CSRF header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The account changed during the update (signed out elsewhere, roles changed, password reset); sign in again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "description": "The database is missing the token_version migration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -532,7 +695,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Organization user list"
+            "description": "Organization user list; each user carries can_reset_password (whether the caller may reset that password, under the same rule and account checks as the reset endpoint)"
           },
           "400": {
             "$ref": "#/components/responses/InvalidId"
@@ -620,9 +783,7 @@
                     "$ref": "#/components/schemas/Email"
                   },
                   "password": {
-                    "type": "string",
-                    "minLength": 8,
-                    "maxLength": 1024
+                    "$ref": "#/components/schemas/Password"
                   },
                   "displayName": {
                     "$ref": "#/components/schemas/DisplayName"
@@ -737,6 +898,116 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/orgs/{orgId}/users/{userId}/password": {
+      "put": {
+        "summary": "Reset a user's password (admin)",
+        "description": "Sets a new temporary password and ends every session of the user. A system_admin may reset any user except system administrators and themselves. An org_admin may reset a user who has an active role in this org, is not a system administrator, and has no active role in an org the caller does not administer. The account must be active and sign in with a local password. Every check runs against the database, not the caller's session, and is repeated under row locks before the write.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "description": "Positive integer ID; anything else returns 400"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "description": "Positive integer ID; anything else returns 400"
+          },
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["newPassword"],
+                "properties": {
+                  "newPassword": {
+                    "$ref": "#/components/schemas/Password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Password reset; all of the user's sessions revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasswordResetOk"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid path ID or invalid payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not allowed to reset this password, or missing CSRF header. Callers who are not system administrators get one generic message for every reason (own account, target is a system administrator, no active role in this org, roles in an org the caller does not administer, not an org admin of this org)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The organisation does not exist, or the user does not exist or has no membership (active or archived) in this org (system admins may reset any user)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The user does not sign in with a local password or is inactive, or the caller's account changed during the request (roles changed, signed out elsewhere); sign in again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
           }
         }
       }

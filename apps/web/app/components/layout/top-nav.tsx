@@ -12,6 +12,7 @@ import ThemeToggle from "./theme-toggle";
 const navItems = [
   { href: "/clients", label: "Dashboard" },
   { href: "/admin", label: "Admin" },
+  { href: "/account", label: "Account" },
   { href: "/logout", label: "Logout" },
 ];
 

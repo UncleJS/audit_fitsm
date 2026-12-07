@@ -3,6 +3,7 @@
 import type { RowDataPacket } from "mysql2";
 import mysql from "mysql2/promise";
 import { config } from "../src/config";
+import { MAX_PASSWORD_LENGTH } from "../src/password-policy";
 
 // Usage: BOOTSTRAP_ADMIN_PASSWORD=... bun scripts/bootstrap-admin.ts [email] [password] [displayName] [orgName]
 // The password should come from BOOTSTRAP_ADMIN_PASSWORD; argv still works but is visible in `ps` and shell history.
@@ -29,8 +30,10 @@ if (envPassword) {
   process.exit(1);
 }
 
-if (password.length < MIN_PASSWORD_LENGTH) {
-  console.error(`error: the admin password must be at least ${MIN_PASSWORD_LENGTH} characters`);
+// Counted in code points, like the API's password policy, which caps every password (login included) at 1024.
+const passwordLength = [...password].length;
+if (passwordLength < MIN_PASSWORD_LENGTH || passwordLength > MAX_PASSWORD_LENGTH) {
+  console.error(`error: the admin password must be ${MIN_PASSWORD_LENGTH}-${MAX_PASSWORD_LENGTH} characters`);
   process.exit(1);
 }
 
@@ -50,6 +53,13 @@ const [tokenVersionRows] = await conn.query<RowDataPacket[]>(
    LIMIT 1`,
 );
 const hasTokenVersion = tokenVersionRows.length > 0;
+const [passwordChangedRows] = await conn.query<RowDataPacket[]>(
+  `SELECT COUNT(*) AS found FROM information_schema.columns
+   WHERE table_schema = DATABASE() AND table_name = 'users'
+     AND column_name IN ('password_changed_UTC', 'password_changed_by')`,
+);
+// Migration 0020. When present, every (re)hash records the change, with no acting user (password_changed_by NULL).
+const hasPasswordChanged = Number(passwordChangedRows[0]?.found) === 2;
 
 await conn.beginTransaction();
 
@@ -74,21 +84,21 @@ try {
   });
 
   // Resetting an existing admin's password also bumps token_version, which invalidates every live session.
+  const changedColumns = hasPasswordChanged ? ", password_changed_UTC, password_changed_by" : "";
+  const changedValues = hasPasswordChanged ? ", UTC_TIMESTAMP(3), NULL" : "";
+  const changedUpdate = hasPasswordChanged
+    ? "password_changed_UTC = UTC_TIMESTAMP(3), password_changed_by = NULL,"
+    : "";
+  const tokenVersionUpdate = hasTokenVersion ? "token_version = token_version + 1," : "";
   await conn.execute(
-    hasTokenVersion
-      ? `INSERT INTO users (email, password_hash, display_name, auth_provider)
-         VALUES (?, ?, ?, 'local')
-         ON DUPLICATE KEY UPDATE
-           password_hash = VALUES(password_hash),
-           display_name = VALUES(display_name),
-           token_version = token_version + 1,
-           updated_UTC = UTC_TIMESTAMP(3)`
-      : `INSERT INTO users (email, password_hash, display_name, auth_provider)
-         VALUES (?, ?, ?, 'local')
-         ON DUPLICATE KEY UPDATE
-           password_hash = VALUES(password_hash),
-           display_name = VALUES(display_name),
-           updated_UTC = UTC_TIMESTAMP(3)`,
+    `INSERT INTO users (email, password_hash, display_name, auth_provider${changedColumns})
+     VALUES (?, ?, ?, 'local'${changedValues})
+     ON DUPLICATE KEY UPDATE
+       password_hash = VALUES(password_hash),
+       display_name = VALUES(display_name),
+       ${tokenVersionUpdate}
+       ${changedUpdate}
+       updated_UTC = UTC_TIMESTAMP(3)`,
     [email, passwordHash, displayName],
   );
 

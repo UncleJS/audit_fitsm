@@ -1150,6 +1150,8 @@ const main = async (): Promise<void> => {
     { method: "GET", path: `/orgs/${orgA}/users` },
     { method: "POST", path: `/orgs/${orgA}/users`, body: {} },
     { method: "PUT", path: `/orgs/${orgA}/users/${userIds.A.viewer}/roles`, body: {} },
+    { method: "PUT", path: `/orgs/${orgA}/users/${userIds.A.viewer}/password`, body: {} },
+    { method: "PUT", path: "/me/password", body: {} },
     { method: "GET", path: `/orgs/${orgA}/audits` },
     { method: "POST", path: `/orgs/${orgA}/audits`, body: {} },
     { method: "PUT", path: `/audits/${auditProg}/status`, body: {} },
@@ -1309,6 +1311,281 @@ const main = async (): Promise<void> => {
       fail("system admin roles changed");
   });
 
+  // ---------------------------------------------------------------- password change and admin reset
+  // Login budget: the per-IP login bucket (30 per 15 min, every attempt counts) is shared with the readiness check
+  // and the integration suite, so this block signs in only 4 times; the reset target reuses an existing session.
+  const NEW_PASSWORD = "Adv-Changed-456!";
+  const pwSelfEmail = emailFor("a.pwself");
+  let pwSelfSession = "";
+  await check("A", "PUT /me/password with a 7-character or 4-astral-character newPassword -> 400", async () => {
+    for (const newPassword of ["1234567", "\u{1F512}".repeat(4)]) {
+      const res = await api("PUT", "/me/password", {
+        session: adminSession,
+        body: { currentPassword: adminPassword, newPassword },
+      });
+      expectStatus(res, 400, `newPassword ${JSON.stringify(newPassword)}`);
+    }
+  });
+  await check("A", "PUT /me/password with newPassword equal to currentPassword -> 400", async () => {
+    const res = await api("PUT", "/me/password", {
+      session: adminSession,
+      body: { currentPassword: adminPassword, newPassword: adminPassword },
+    });
+    expectStatus(res, 400, "same password");
+  });
+
+  await check(
+    "E",
+    "password change: wrong current password -> 400, other sessions revoked, old password refused",
+    async () => {
+      const userId = await createUser(orgA, "a.pwself", ["auditor"]);
+      const kept = await login(pwSelfEmail, USER_PASSWORD);
+      const other = await login(pwSelfEmail, USER_PASSWORD);
+
+      const wrong = await api("PUT", "/me/password", {
+        session: kept,
+        body: { currentPassword: "not-the-password", newPassword: NEW_PASSWORD },
+      });
+      expectStatus(wrong, 400, "wrong current password");
+      if (wrong.json?.error !== "Current password is incorrect")
+        fail(`wrong current password body: ${describe(wrong)}`);
+      expectOk(await api("GET", "/me", { session: other }), "other session still valid after a failed change");
+
+      const noCsrf = await api("PUT", "/me/password", {
+        session: kept,
+        body: { currentPassword: USER_PASSWORD, newPassword: NEW_PASSWORD },
+        csrf: false,
+      });
+      expectStatus(noCsrf, 403, "missing CSRF header");
+      const anonymous = await api("PUT", "/me/password", {
+        body: { currentPassword: USER_PASSWORD, newPassword: NEW_PASSWORD },
+      });
+      expectStatus(anonymous, 401, "unauthenticated");
+
+      const changed = await api("PUT", "/me/password", {
+        session: kept,
+        body: { currentPassword: USER_PASSWORD, newPassword: NEW_PASSWORD },
+      });
+      expectOk(changed, "change password");
+      if (changed.json?.sessionKept !== true) fail(`sessionKept: ${describe(changed)}`);
+      const renewed = sessionFrom(changed.headers) || fail("change set no new session cookie");
+      const meRenewed = await api("GET", "/me", { session: renewed });
+      expectOk(meRenewed, "renewed session");
+      if (Number(meRenewed.json?.sub) !== userId) fail("renewed session is for another user");
+      if (typeof meRenewed.json?.passwordChangedAt !== "string") fail("passwordChangedAt not set");
+      if (jwtPayload(renewed).authTime !== jwtPayload(kept).authTime) fail("renewed session got a new authTime");
+      expectStatus(await api("GET", "/me", { session: other }), 401, "other session after the change");
+      expectStatus(await api("GET", "/me", { session: kept }), 401, "pre-change cookie of the same session");
+
+      const oldLogin = await api("POST", "/auth/login", { body: { email: pwSelfEmail, password: USER_PASSWORD } });
+      expectStatus(oldLogin, 401, "login with the old password");
+
+      // The new password is the current one now (checked without spending another login).
+      const back = await api("PUT", "/me/password", {
+        session: renewed,
+        body: { currentPassword: NEW_PASSWORD, newPassword: `${NEW_PASSWORD}x` },
+      });
+      expectOk(back, "change again with the new password as current");
+      pwSelfSession = sessionFrom(back.headers) || fail("second change set no session cookie");
+    },
+  );
+
+  // Admin reset. The target of the successful reset is lead_auditor(A), whose session is not used after this.
+  const movedUserId = await createUser(orgA, "a.moved", ["viewer"]);
+  expectOk(
+    await api("PUT", `/orgs/${orgA}/users/${movedUserId}/roles`, { session: adminSession, body: { roles: [] } }),
+    "archive a.moved in A",
+  );
+  expectOk(
+    await api("PUT", `/orgs/${orgB}/users/${movedUserId}/roles`, {
+      session: adminSession,
+      body: { roles: ["viewer"] },
+    }),
+    "attach a.moved to B",
+  );
+  // Only an archived membership in A, no active role anywhere.
+  const archivedOnlyUserId = await createUser(orgA, "a.archivedonly", ["viewer"]);
+  expectOk(
+    await api("PUT", `/orgs/${orgA}/users/${archivedOnlyUserId}/roles`, { session: adminSession, body: { roles: [] } }),
+    "archive a.archivedonly in A",
+  );
+  const resetCases: Array<[string, () => Promise<ApiResponse>, number[]]> = [
+    [
+      "org_admin(A) resets a user whose only A membership is archived",
+      () =>
+        api("PUT", `/orgs/${orgA}/users/${archivedOnlyUserId}/password`, {
+          session: oaA,
+          body: { newPassword: NEW_PASSWORD },
+        }),
+      [403],
+    ],
+    [
+      "viewer(A) resets auditor(A)",
+      () =>
+        api("PUT", `/orgs/${orgA}/users/${userIds.A.auditor}/password`, {
+          session: sessions.viewer,
+          body: { newPassword: NEW_PASSWORD },
+        }),
+      [403],
+    ],
+    [
+      "org_admin(A) resets the system admin",
+      () =>
+        api("PUT", `/orgs/${orgA}/users/${adminId}/password`, { session: oaA, body: { newPassword: NEW_PASSWORD } }),
+      [403, 404],
+    ],
+    [
+      "org_admin(A) resets a former A member now active in B",
+      () =>
+        api("PUT", `/orgs/${orgA}/users/${movedUserId}/password`, {
+          session: oaA,
+          body: { newPassword: NEW_PASSWORD },
+        }),
+      [403],
+    ],
+    [
+      "org_admin(A) resets viewer(B) through org B",
+      () =>
+        api("PUT", `/orgs/${orgB}/users/${userIds.B.viewer}/password`, {
+          session: oaA,
+          body: { newPassword: NEW_PASSWORD },
+        }),
+      [403],
+    ],
+    [
+      "org_admin(A) resets viewer(B) through org A",
+      () =>
+        api("PUT", `/orgs/${orgA}/users/${userIds.B.viewer}/password`, {
+          session: oaA,
+          body: { newPassword: NEW_PASSWORD },
+        }),
+      [404],
+    ],
+    [
+      "org_admin(A) resets their own password",
+      () =>
+        api("PUT", `/orgs/${orgA}/users/${userIds.A.org_admin}/password`, {
+          session: oaA,
+          body: { newPassword: NEW_PASSWORD },
+        }),
+      [403],
+    ],
+    [
+      "system admin resets their own password",
+      () =>
+        api("PUT", `/orgs/${orgA}/users/${adminId}/password`, {
+          session: adminSession,
+          body: { newPassword: NEW_PASSWORD },
+        }),
+      [403],
+    ],
+    [
+      "system admin resets in a missing org",
+      () =>
+        api("PUT", `/orgs/999999999/users/${userIds.A.auditor}/password`, {
+          session: adminSession,
+          body: { newPassword: NEW_PASSWORD },
+        }),
+      [404],
+    ],
+    [
+      "system admin resets a missing user",
+      () =>
+        api("PUT", `/orgs/${orgA}/users/999999999/password`, {
+          session: adminSession,
+          body: { newPassword: NEW_PASSWORD },
+        }),
+      [404],
+    ],
+    [
+      "org_admin(A) resets with a 7-character password",
+      () =>
+        api("PUT", `/orgs/${orgA}/users/${userIds.A.auditor}/password`, {
+          session: oaA,
+          body: { newPassword: "1234567" },
+        }),
+      [400],
+    ],
+  ];
+  for (const [name, call, expected] of resetCases) {
+    await check("E", `password reset: ${name} -> ${expected.join("|")}`, async () => {
+      expectStatus(await call(), expected, name);
+    });
+  }
+  await check(
+    "E",
+    "password reset: every org_admin denial answers the same 403 body, whatever the reason",
+    async () => {
+      const targets = [adminId, movedUserId, archivedOnlyUserId, userIds.A.org_admin];
+      const bodies = new Set<string>();
+      for (const target of targets) {
+        const res = await api("PUT", `/orgs/${orgA}/users/${target}/password`, {
+          session: oaA,
+          body: { newPassword: NEW_PASSWORD },
+        });
+        // The system admin may hold no membership in A (then 404, like any user outside the org).
+        if (target === adminId && res.status === 404) continue;
+        expectStatus(res, 403, `target ${target}`);
+        bodies.add(JSON.stringify(res.json));
+      }
+      const viaB = await api("PUT", `/orgs/${orgB}/users/${userIds.B.viewer}/password`, {
+        session: oaA,
+        body: { newPassword: NEW_PASSWORD },
+      });
+      expectStatus(viaB, 403, "not org_admin of B");
+      bodies.add(JSON.stringify(viaB.json));
+      if (bodies.size !== 1) fail(`403 bodies differ: ${[...bodies].join(" | ")}`);
+    },
+  );
+  await check("E", "password reset: a system admin may reset a user with only an archived membership", async () => {
+    const res = await api("PUT", `/orgs/${orgA}/users/${archivedOnlyUserId}/password`, {
+      session: adminSession,
+      body: { newPassword: NEW_PASSWORD },
+    });
+    expectOk(res, "system admin reset of a.archivedonly");
+  });
+  await check(
+    "E",
+    "password reset denials left the sessions of auditor(A), org_admin(A) and the system admin valid",
+    async () => {
+      expectOk(await api("GET", "/me", { session: sessions.auditor }), "auditor(A) session");
+      expectOk(await api("GET", "/me", { session: sessions.org_admin }), "org_admin(A) session");
+      expectOk(await api("GET", "/me", { session: adminSession }), "system admin session");
+    },
+  );
+  await check(
+    "E",
+    "password reset: org_admin(A) sets a 600-emoji password on lead_auditor(A) -> 200, sessions revoked, login works",
+    async () => {
+      const list = await api("GET", `/orgs/${orgA}/users`, { session: oaA });
+      expectOk(list, "list A users");
+      const flags = new Map(
+        (list.json as Array<{ id: number; can_reset_password: boolean }>).map((u) => [
+          Number(u.id),
+          u.can_reset_password,
+        ]),
+      );
+      if (flags.get(userIds.A.lead_auditor) !== true) fail("can_reset_password false for lead_auditor(A)");
+      if (flags.get(userIds.A.org_admin) !== false) fail("can_reset_password true for the caller itself");
+      if (flags.get(movedUserId) !== false) fail("can_reset_password true for a user active in B");
+      if (flags.get(archivedOnlyUserId) !== false) fail("can_reset_password true for an archived-only member");
+
+      expectOk(await api("GET", "/me", { session: sessions.lead_auditor }), "target session before the reset");
+      // 600 astral characters: 600 code points but 1200 UTF-16 units. Login measures length the same way as every
+      // path that sets a password, so this password must sign in.
+      const emojiPassword = "\u{1F511}".repeat(600);
+      const res = await api("PUT", `/orgs/${orgA}/users/${userIds.A.lead_auditor}/password`, {
+        session: oaA,
+        body: { newPassword: emojiPassword },
+      });
+      expectOk(res, "reset");
+      if (Number(res.json?.userId) !== userIds.A.lead_auditor) fail(`reset body: ${describe(res)}`);
+      expectStatus(await api("GET", "/me", { session: sessions.lead_auditor }), 401, "target session after the reset");
+      expectOk(await api("GET", "/me", { session: oaA }), "the resetting admin keeps their session");
+      await login(emailFor("a.lead_auditor"), emojiPassword);
+    },
+  );
+
   await check("E", "email enumeration: conflicts look identical (B member, case variant, system admin)", async () => {
     const attempt = (email: string) =>
       api("POST", `/orgs/${orgA}/users`, {
@@ -1389,6 +1666,26 @@ const main = async (): Promise<void> => {
     expectOk(res, "exports list");
     const count = Array.isArray(res.json) ? res.json.length : -1;
     if (count > 10 || count < 0) fail(`${count} stored PDFs`);
+  });
+
+  await check("F", "wrong current passwords on PUT /me/password -> 429 like failed logins, session kept", async () => {
+    if (!pwSelfSession) skip("the password change case did not leave a session");
+    // The (email, source) login bucket allows 10 failures per 15 min. The last successful change cleared it, so the
+    // 11th wrong guess is the first refused one.
+    let limited: ApiResponse | null = null;
+    let attempts = 0;
+    for (let i = 0; i < 12 && !limited; i += 1) {
+      attempts += 1;
+      const res = await api("PUT", "/me/password", {
+        session: pwSelfSession,
+        body: { currentPassword: `wrong-${i}`, newPassword: NEW_PASSWORD },
+      });
+      if (res.status === 429) limited = res;
+      else if (res.status !== 400) fail(`attempt ${attempts}: ${describe(res)}`);
+    }
+    if (!limited) fail(`no 429 after ${attempts} wrong current passwords`);
+    if (!(limited as ApiResponse).headers.get("retry-after")) fail("429 lacks retry-after");
+    expectOk(await api("GET", "/me", { session: pwSelfSession }), "session after the limit");
   });
 
   await check("F", "login flood on a throwaway email -> 429 with retry-after, nosniff, CSP", async () => {

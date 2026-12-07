@@ -27,7 +27,9 @@ Env:
   KEEP_CONTAINERS=1                           Keep the CI pod for debugging.
 
 Excluded operations: POST /auth/login (it would lock out the fuzz account) and
-POST /auth/logout (it revokes the session the fuzzer uses).
+POST /auth/logout (it revokes the session the fuzzer uses). PUT /me/password is
+fuzzed but can never succeed (the fuzzer does not know the current password);
+the role update and admin password reset target a separate viewer account.
 Excluded check: unsupported_method (undeclared methods get 404, or 403
 without the CSRF header, not 405).
 
@@ -95,8 +97,10 @@ export SESSION_COOKIE
 
 # PUT /orgs/{orgId}/users/{userId}/roles on the fuzz admin itself would revoke the fuzzer's own session (a role
 # change revokes the user's sessions, by design), and every later request would get 401. That operation is pointed
-# at a separate viewer account instead; only its userId is fixed, everything else is still fuzzed.
-log "creating the target user for role updates"
+# at a separate viewer account instead; only its userId is fixed, everything else is still fuzzed. The admin password
+# reset (PUT /orgs/{orgId}/users/{userId}/password) is pointed at the same viewer, for the same reason: it revokes
+# every session of its target.
+log "creating the target user for role updates and password resets"
 TARGET_PASSWORD="$(random_secret)"
 export TARGET_PASSWORD
 # Secrets go to podman by variable name only, never as values on a command line (visible in /proc/<pid>/cmdline).
@@ -136,6 +140,12 @@ log "running Schemathesis for up to ${MAX_TIME}s"
 #   - PUT /orgs/{orgId}/users/{userId}/roles always targets the viewer created above. Its negative_data_rejection
 #     check is off because the fixed userId also replaces the out-of-range userId of negative cases, which then
 #     look like "invalid userId accepted".
+#   - PUT /orgs/{orgId}/users/{userId}/password targets the same viewer, with negative_data_rejection off for the
+#     same reason. Resetting the viewer's password and sessions is harmless: the fuzzer never signs in as it.
+#   - PUT /me/password runs as the fuzz admin. It cannot change the admin password (or end the fuzzer's session):
+#     that needs the current password, which the fuzzer never sends, so every generated currentPassword gets the
+#     documented 400 "Current password is incorrect" and, once the failed-login buckets for the admin email are full,
+#     the documented 429. positive_data_acceptance accepts both for this operation.
 #   - The assessments, details and scope-targets writes take catalog codes (requirementCode, fieldKey, processCode)
 #     that exist only in the database; the spec can only describe their shape, so an unknown code gets the
 #     documented 400 {"error":"Invalid request payload","unknown":{...}}. positive_data_acceptance accepts that 400
@@ -157,6 +167,15 @@ unsupported_method.enabled = false
 include-name = "PUT /orgs/{orgId}/users/{userId}/roles"
 parameters = { "path.userId" = "\${FUZZ_ROLES_USER_ID}" }
 checks.negative_data_rejection.enabled = false
+
+[[operations]]
+include-name = "PUT /orgs/{orgId}/users/{userId}/password"
+parameters = { "path.userId" = "\${FUZZ_ROLES_USER_ID}" }
+checks.negative_data_rejection.enabled = false
+
+[[operations]]
+include-name = "PUT /me/password"
+checks.positive_data_acceptance.expected-statuses = ["2xx", "400", "401", "403", "404", "409", "429"]
 
 [[operations]]
 include-name = [

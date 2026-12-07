@@ -33,6 +33,7 @@ type OrgUserRow = {
   is_active: boolean;
   has_active_org_roles: boolean;
   roles: string[];
+  can_reset_password?: boolean;
 };
 
 type MessageVariant = "info" | "success" | "warning" | "error";
@@ -370,6 +371,36 @@ export default function AdminPage() {
     }
   };
 
+  /** Sets a new temporary password for a user; the API also ends all of that user's sessions. */
+  const resetUserPassword = async (userId: number, newPassword: string): Promise<boolean> => {
+    setMessage("");
+    if (!selectedClientId) {
+      setMessage("Select a client first.", "error");
+      return false;
+    }
+    const user = orgUsers.find((row) => row.id === userId);
+    const label = user ? decodeHtmlEntities(user.email) : `user ${userId}`;
+    if (!window.confirm(`Reset the password of ${label}? All of their sessions will be signed out.`)) return false;
+    try {
+      const res = await apiFetch(`/orgs/${selectedClientId}/users/${userId}/password`, {
+        method: "PUT",
+        body: JSON.stringify({ newPassword }),
+      });
+      if (!res.ok) {
+        if (res.status !== 401) setMessage(await apiErrorMessage(res, "Password reset failed."), "error");
+        return false;
+      }
+      setMessage(
+        `Password reset for ${label}. Give them the new temporary password through a safe channel.`,
+        "success",
+      );
+      return true;
+    } catch {
+      setMessage(`Password reset failed. ${NETWORK_ERROR_MESSAGE}`, "error");
+      return false;
+    }
+  };
+
   const createClient = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setMessage("");
@@ -521,6 +552,7 @@ export default function AdminPage() {
                   savingRolesByUserId,
                   saveUserRoles,
                   archiveUserInClient,
+                  resetUserPassword,
                   setRoleEditsByUserId,
                 }}
               />

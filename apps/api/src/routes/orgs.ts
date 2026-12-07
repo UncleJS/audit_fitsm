@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 UncleJS
 import type { AppBase } from "../app-base";
-import { summarizeMemberships } from "../memberships";
-import type { Queryable, RowDataPacket } from "../support";
+import {
+  type MembershipRow,
+  type MembershipSummary,
+  PASSWORD_RESET_FORBIDDEN,
+  type PasswordResetCaller,
+  passwordResetAccountConflict,
+  passwordResetDenial,
+  summarizeMemberships,
+} from "../memberships";
+import { resetUserPasswordSchema } from "../password-policy";
+import type { AuthPayload, Queryable, RowDataPacket } from "../support";
 import {
   affectedRowsOf,
   createClientSchema,
@@ -11,9 +20,13 @@ import {
   forbidden,
   getAccessibleOrgIds,
   hasOrgRole,
+  hasPasswordChangedColumns,
+  hasRole,
+  hasTokenVersionColumn,
   insertIdOf,
   isDuplicateKeyError,
   isSystemAdmin,
+  logSecurityEvent,
   notFound,
   revokeUserSessions,
   unauthorized,
@@ -34,25 +47,119 @@ export class OrgWriteRejected extends Error {
   }
 }
 
-/** Locks and summarizes every membership row (active and archived) of a user. */
-const lockMemberships = async (conn: Queryable, userId: number) => {
+class PasswordResetRejected extends Error {
+  constructor(readonly check: Exclude<PasswordResetCheck, { status: 200 }>) {
+    super(check.error);
+  }
+}
+
+const membershipRowOf = (row: RowDataPacket): MembershipRow => ({
+  orgId: Number(row.org_id),
+  roleCode: String(row.role_code),
+  active: row.membership_archived_UTC === null && row.role_archived_UTC === null,
+});
+
+type LockMode = "update" | "share" | "none";
+const lockClause = (mode: LockMode) =>
+  mode === "update" ? "FOR UPDATE" : mode === "share" ? "LOCK IN SHARE MODE" : "";
+
+/** Reads (and, unless mode is "none", locks) every membership row (active and archived) of a user. */
+const readMemberships = async (conn: Queryable, userId: number, mode: LockMode) => {
   const [rows] = await conn.query<RowDataPacket[]>(
     `SELECT our.org_id, our.archived_UTC AS membership_archived_UTC, r.code AS role_code,
             r.archived_UTC AS role_archived_UTC
      FROM org_user_roles our
      JOIN roles r ON r.id = our.role_id
      WHERE our.user_id = ?
-     FOR UPDATE`,
+     ${lockClause(mode)}`,
     [userId],
   );
-  return summarizeMemberships(
-    rows.map((row) => ({
-      orgId: Number(row.org_id),
-      roleCode: String(row.role_code),
-      active: row.membership_archived_UTC === null && row.role_archived_UTC === null,
-    })),
-  );
+  return summarizeMemberships(rows.map(membershipRowOf));
 };
+
+/** Locks and summarizes every membership row (active and archived) of a user. */
+const lockMemberships = (conn: Queryable, userId: number) => readMemberships(conn, userId, "update");
+
+/** The caller as stored in the database: the same view, built from its current memberships. */
+const passwordResetCallerFromDb = (userId: number, memberships: MembershipSummary): PasswordResetCaller => ({
+  userId,
+  isSystemAdmin: memberships.isSystemAdmin,
+  adminOrgIds: [...memberships.activeRoleCodesByOrg.entries()]
+    .filter(([, roles]) => hasRole(roles, "org_admin"))
+    .map(([orgId]) => orgId),
+});
+
+type PasswordResetCheck = { status: 403 | 404 | 409; error: string; reason: string } | { status: 200 };
+
+/**
+ * Every check of an admin password reset, against the database rather than the session: the caller's session is
+ * still current (token_version), the caller still administers the org, the reset rule (passwordResetDenial) and
+ * the account state. Run once without locks before hashing, so a denied request costs no hash, and again with
+ * locks inside the write transaction. The caller and target user rows are locked in id order, then their
+ * memberships (the caller's shared, the target's exclusive), the same order the roles PUT uses, so the two cannot
+ * deadlock.
+ */
+const checkPasswordReset = async (
+  conn: Queryable,
+  auth: AuthPayload,
+  orgId: number,
+  userId: number,
+  locking: boolean,
+): Promise<PasswordResetCheck> => {
+  const tokenVersionColumn = await hasTokenVersionColumn();
+  const userRowsById = new Map<number, RowDataPacket>();
+  for (const id of [...new Set([auth.sub, userId])].sort((a, b) => a - b)) {
+    const [rows] = await conn.query<RowDataPacket[]>(
+      `SELECT id, auth_provider, is_active${tokenVersionColumn ? ", token_version" : ""}
+       FROM users
+       WHERE id = ? AND archived_UTC IS NULL
+       LIMIT 1
+       ${lockClause(locking ? "update" : "none")}`,
+      [id],
+    );
+    if (rows[0]) userRowsById.set(id, rows[0]);
+  }
+
+  const callerRow = userRowsById.get(auth.sub);
+  const sessionCurrent =
+    callerRow !== undefined &&
+    Number(callerRow.is_active) === 1 &&
+    (!tokenVersionColumn || Number(callerRow.token_version) === auth.tokenVersion);
+  if (!sessionCurrent) {
+    return {
+      status: 409,
+      error: "Your account changed while the reset was being checked. Sign in again and retry.",
+      reason: "stale_session",
+    };
+  }
+  const caller = passwordResetCallerFromDb(
+    auth.sub,
+    await readMemberships(conn, auth.sub, locking && auth.sub !== userId ? "share" : "none"),
+  );
+
+  const targetRow = userRowsById.get(userId);
+  const target = targetRow ? await readMemberships(conn, userId, locking ? "update" : "none") : null;
+  const denial = passwordResetDenial(caller, orgId, userId, target);
+  if (denial) return denial;
+  const conflict = targetRow
+    ? passwordResetAccountConflict({
+        authProvider: String(targetRow.auth_provider),
+        isActive: Number(targetRow.is_active) === 1,
+      })
+    : null;
+  if (conflict) return { status: 409, error: conflict, reason: "account_state" };
+  return { status: 200 };
+};
+
+/** The caller as the password reset rule sees it: system admin flag and the orgs it administers. */
+const passwordResetCallerOf = (auth: AuthPayload): PasswordResetCaller => ({
+  userId: auth.sub,
+  isSystemAdmin: isSystemAdmin(auth),
+  adminOrgIds: Object.entries(auth.orgRoles)
+    .filter(([, roles]) => hasRole(roles, "org_admin"))
+    .map(([orgId]) => Number(orgId))
+    .filter((value) => Number.isSafeInteger(value)),
+});
 
 export type OrgUserCreateInput = {
   orgId: number;
@@ -264,6 +371,7 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
          u.email,
          u.display_name,
          u.is_active,
+         u.auth_provider,
          MAX(CASE WHEN our.archived_UTC IS NULL THEN 1 ELSE 0 END) AS has_active_org_roles,
          GROUP_CONCAT(
            DISTINCT CASE WHEN our.archived_UTC IS NULL AND r.archived_UTC IS NULL THEN r.code END
@@ -273,10 +381,32 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
        JOIN org_user_roles our ON our.user_id = u.id AND our.org_id = ?
        LEFT JOIN roles r ON r.id = our.role_id
        WHERE u.archived_UTC IS NULL
-       GROUP BY u.id, u.email, u.display_name, u.is_active
+       GROUP BY u.id, u.email, u.display_name, u.is_active, u.auth_provider
        ORDER BY u.display_name ASC, u.email ASC`,
         [orgId],
       );
+
+      // Every membership (all orgs) of the listed users, so the list can say whether the caller may reset each
+      // password under the same rule as PUT /orgs/:orgId/users/:userId/password.
+      const userIds = rows.map((row) => Number(row.id));
+      const membershipRowsByUser = new Map<number, MembershipRow[]>();
+      if (userIds.length) {
+        const [membershipRows] = await db.query<RowDataPacket[]>(
+          `SELECT our.user_id, our.org_id, our.archived_UTC AS membership_archived_UTC, r.code AS role_code,
+                  r.archived_UTC AS role_archived_UTC
+           FROM org_user_roles our
+           JOIN roles r ON r.id = our.role_id
+           WHERE our.user_id IN (${userIds.map(() => "?").join(",")})`,
+          userIds,
+        );
+        for (const row of membershipRows) {
+          const userId = Number(row.user_id);
+          const list = membershipRowsByUser.get(userId) ?? [];
+          list.push(membershipRowOf(row));
+          membershipRowsByUser.set(userId, list);
+        }
+      }
+      const caller = passwordResetCallerOf(auth);
 
       return rows.map((row) => ({
         id: Number(row.id),
@@ -288,6 +418,18 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
           .split(",")
           .map((role) => role.trim())
           .filter(Boolean),
+        // Same rule and account checks as the reset itself, so the button shows only where the reset can succeed.
+        can_reset_password:
+          passwordResetDenial(
+            caller,
+            orgId,
+            Number(row.id),
+            summarizeMemberships(membershipRowsByUser.get(Number(row.id)) ?? []),
+          ) === null &&
+          passwordResetAccountConflict({
+            authProvider: String(row.auth_provider),
+            isActive: Number(row.is_active) === 1,
+          }) === null,
       }));
     })
     .post("/orgs/:orgId/users", async ({ auth, params, body, set }) => {
@@ -498,4 +640,78 @@ export const registerOrgRoutes = (app: AppBase): AppBase =>
         }
         throw error;
       }
+    })
+    .put("/orgs/:orgId/users/:userId/password", async ({ auth, params, body, set }) => {
+      const orgId = Number(params.orgId);
+      const userId = Number(params.userId);
+      const parsed = resetUserPasswordSchema.safeParse(body);
+
+      // Same order as the roles PUT: 401, 403 (not org_admin of this org), 400, 404 (org), then the target checks.
+      if (!auth) {
+        set.status = 401;
+        return unauthorized;
+      }
+      if (!hasOrgRole(auth, orgId, "org_admin")) {
+        logSecurityEvent("password_reset_denied", {
+          actor: auth.sub,
+          target: userId,
+          org: orgId,
+          status: 403,
+          reason: "not_org_admin",
+        });
+        set.status = 403;
+        return { error: PASSWORD_RESET_FORBIDDEN };
+      }
+      if (!parsed.success) {
+        set.status = 400;
+        return { error: "Invalid password payload", details: parsed.error.flatten() };
+      }
+      if (!(await orgExists(orgId))) {
+        set.status = 404;
+        return notFound;
+      }
+
+      const reject = (check: Exclude<PasswordResetCheck, { status: 200 }>) => {
+        logSecurityEvent("password_reset_denied", {
+          actor: auth.sub,
+          target: userId,
+          org: orgId,
+          status: check.status,
+          reason: check.reason,
+        });
+        set.status = check.status;
+        return { error: check.error };
+      };
+
+      // Authorized first, without locks, so a denied request costs no hash; hashed outside the transaction so no
+      // row locks are held while hashing; then every check runs again under locks before the write.
+      const precheck = await checkPasswordReset(db, auth, orgId, userId, false);
+      if (precheck.status !== 200) return reject(precheck);
+      const passwordHash = await Bun.password.hash(parsed.data.newPassword, { algorithm: "argon2id" });
+      const recordChange = (await hasPasswordChangedColumns())
+        ? "password_changed_UTC = UTC_TIMESTAMP(3), password_changed_by = ?,"
+        : "";
+
+      try {
+        await withTransaction(async (conn) => {
+          const check = await checkPasswordReset(conn, auth, orgId, userId, true);
+          if (check.status !== 200) throw new PasswordResetRejected(check);
+
+          await conn.execute(
+            `UPDATE users
+             SET ${recordChange}
+                 password_hash = ?
+             WHERE id = ? AND archived_UTC IS NULL`,
+            recordChange ? [auth.sub, passwordHash, userId] : [passwordHash, userId],
+          );
+          // Every session of the target ends, including any held by whoever knew the old password.
+          await revokeUserSessions(userId, conn);
+        });
+      } catch (error) {
+        if (error instanceof PasswordResetRejected) return reject(error.check);
+        throw error;
+      }
+
+      logSecurityEvent("password_reset", { actor: auth.sub, target: userId, org: orgId });
+      return { ok: true, userId };
     }) as unknown as AppBase;
