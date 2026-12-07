@@ -124,7 +124,7 @@ Behavior notes:
 ## Audits
 
 - `GET /orgs/:orgId/audits` - `?archived=1` lists archived audits (lead auditor and up)
-- `POST /orgs/:orgId/audits`
+- `POST /orgs/:orgId/audits` - body `{ name, auditDate, certGoalLevel?, copyFromAuditId? }`; returns `201 { id }`
 - `PUT /audits/:auditId` - body `{ name?, auditDate? }` (at least one); returns `{ id, name, auditDate }`
 - `PUT /audits/:auditId/status`
 - `POST /audits/:auditId/archive` - returns `{ id, archived: true }`
@@ -136,6 +136,9 @@ Behavior notes:
 - `POST /orgs/:orgId/audits` accepts `certGoalLevel` (1-4, the seeded target levels; default 3) and applies it to all process targets at creation
 - `auditDate` must be a real calendar date (`yyyy-MM-dd`) with a year from 1900 to 2999
 - creating an audit in an archived org returns `409 {"error":"Organisation is archived"}` to a system admin and `404` to everyone else
+- `copyFromAuditId` creates the audit as a copy of an earlier audit of the same client, for yearly re-audits. The source may be completed or archived. Copied: the active scope targets (cert goal, custom goal, scope), the active assessments (score, comment and evidence text) and the active detail responses, each only for catalog entries that are still active. Not copied: the conclusion, assessment notes and history, the activity log, PDF exports and the status (the copy starts as `draft`). An assessment archived on the source is not copied; the copy gets a fresh default row for that requirement, like a new audit. Processes and requirements the source has no active row for get the defaults of a new audit, with `certGoalLevel` as their goal. Copied rows start at version 1
+- `copyFromAuditId` errors: a missing ID, or an audit of another client (archived or not), returns `404 {"error":"Source audit not found"}`. Roles and the name check are the same as for a plain create (`403` below lead auditor, duplicate-name `409`). The copy is one transaction: on any error nothing is created
+- a copy records `audit_copied` on the new audit with only the source audit ID (never its name, since the source may be archived and the activity log is visible to every role) and the number of copied scope targets, assessments and detail responses; the activity panel shows "Copied from audit #<id>"
 - the workspace returns `version` (and `updatedAt`) per requirement and per detail row, and on the conclusion, to send back as `baseVersion`
 - `GET /audits/:auditId/workspace` returns the combined payload used by the audit page
 - `PUT /audits/:auditId`, archive and restore need lead auditor, org admin or system admin in the audit's client: `401` without a session, `400` for a bad payload, `404 {"error":"Audit not found"}` for a missing or archived audit (restore: a missing one) or for a caller with no role in its client, `403` for members below lead auditor. Lead roles may still edit or archive a completed audit, as with other writes

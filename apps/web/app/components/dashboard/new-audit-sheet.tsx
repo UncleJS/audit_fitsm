@@ -4,12 +4,14 @@
 import { FilePlus2 } from "lucide-react";
 import type { FormEvent } from "react";
 import DateOnlyInput from "../../components/date-only-input";
+import type { CopySourceOption } from "../../lib/copy-sources";
 import { Button } from "../ui/button";
 import { Sheet } from "../ui/sheet";
 
 export default function NewAuditSheet({
   sheet,
   form,
+  copy,
   triggerLabel = "New audit",
 }: {
   sheet: { open: boolean; onOpenChange: (open: boolean) => void };
@@ -21,6 +23,13 @@ export default function NewAuditSheet({
     setCertGoalLevel: (value: string) => void;
     date: string;
     setDate: (value: string) => void;
+  };
+  /** "Copy from" choices: the selected client's audits (archived ones included for lead roles). */
+  copy: {
+    options: CopySourceOption[];
+    value: string;
+    setValue: (value: string) => void;
+    notice?: string;
   };
   triggerLabel?: string;
 }) {
@@ -50,6 +59,33 @@ export default function NewAuditSheet({
           />
         </div>
         <div className="grid gap-2">
+          <label htmlFor="new-audit-copy-from" className="text-sm font-medium text-fg-secondary">
+            Copy from (optional)
+          </label>
+          <select
+            id="new-audit-copy-from"
+            value={copy.value}
+            onChange={(event) => copy.setValue(event.target.value)}
+            aria-describedby="new-audit-copy-from-help"
+          >
+            <option value="">Start empty</option>
+            {copy.options.map((option) => (
+              <option key={option.id} value={String(option.id)}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          <p id="new-audit-copy-from-help" className="text-xs text-muted">
+            Copies scope and targets, scores, comments, evidence and audit details from a previous audit of this client.
+            The conclusion, notes, activity and PDF exports are not copied; the new audit starts as draft.
+          </p>
+          {copy.notice ? (
+            <p role="alert" className="text-xs text-danger-fg">
+              {copy.notice}
+            </p>
+          ) : null}
+        </div>
+        <div className="grid gap-2">
           <label htmlFor="new-audit-goal" className="text-sm font-medium text-fg-secondary">
             Certification goal
           </label>
@@ -64,6 +100,11 @@ export default function NewAuditSheet({
             <option value="3">3 - Defined / Complete</option>
             <option value="4">4 - Managed / Aligned</option>
           </select>
+          {copy.value ? (
+            <p className="text-xs text-muted">
+              Used only for processes the copied audit has no target for; copied targets keep their goals.
+            </p>
+          ) : null}
         </div>
         <div className="grid gap-2">
           <label htmlFor="new-audit-date" className="text-sm font-medium text-fg-secondary">

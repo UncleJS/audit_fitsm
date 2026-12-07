@@ -24,6 +24,7 @@ import {
   type MeResponse,
   NETWORK_ERROR_MESSAGE,
 } from "../lib/api";
+import { copyFromAuditIdOf, copySourceOptions, effectiveCopySource } from "../lib/copy-sources";
 import { csvExportPath, readCsvBomPreference, saveCsvBomPreference } from "../lib/csv-download";
 import { localDateString } from "../lib/date-format";
 import { hasOrgRole } from "../lib/roles";
@@ -64,6 +65,9 @@ export default function HomePage() {
   const [newAuditName, setNewAuditName] = useState("");
   const [newAuditDate, setNewAuditDate] = useState("");
   const [newAuditCertGoalLevel, setNewAuditCertGoalLevel] = useState("3");
+  const [newAuditCopyFrom, setNewAuditCopyFrom] = useState("");
+  const [copyArchivedAudits, setCopyArchivedAudits] = useState<AuditRow[]>([]);
+  const [copyArchivedNotice, setCopyArchivedNotice] = useState("");
   const [auditSheetOpen, setAuditSheetOpen] = useState(false);
   const [message, setMessage] = useState("");
   const [me, setMe] = useState<MeResponse | null>(null);
@@ -73,6 +77,7 @@ export default function HomePage() {
   const [restoringAuditId, setRestoringAuditId] = useState<number | null>(null);
   const clientDataControllerRef = useRef<AbortController | null>(null);
   const archivedControllerRef = useRef<AbortController | null>(null);
+  const copyArchivedControllerRef = useRef<AbortController | null>(null);
 
   const loadClients = async () => {
     setClientsState("loading");
@@ -220,6 +225,40 @@ export default function HomePage() {
   }, [selectedClientId]);
 
   const canSeeArchived = hasOrgRole(me, selectedClientId, "lead_auditor");
+
+  // Archived audits are offered as copy sources to lead roles, loaded each time the new-audit sheet opens. Opening
+  // the sheet or changing the client always starts with no copy source.
+  useEffect(() => {
+    copyArchivedControllerRef.current?.abort();
+    setNewAuditCopyFrom("");
+    setCopyArchivedAudits([]);
+    setCopyArchivedNotice("");
+    if (!auditSheetOpen || !selectedClientId || !canSeeArchived) return;
+    const controller = new AbortController();
+    copyArchivedControllerRef.current = controller;
+    void (async () => {
+      try {
+        const res = await apiFetch(`/orgs/${selectedClientId}/audits?archived=1`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        if (!res.ok) {
+          const error = await apiErrorMessage(res, "Archived audits could not be loaded.");
+          if (!controller.signal.aborted) setCopyArchivedNotice(`${error} Only active audits are listed.`);
+          return;
+        }
+        const rows = (await res.json()) as AuditRow[];
+        if (!controller.signal.aborted) setCopyArchivedAudits(rows);
+      } catch (error) {
+        if (controller.signal.aborted || isAbortError(error)) return;
+        setCopyArchivedNotice(`${NETWORK_ERROR_MESSAGE} Only active audits are listed.`);
+      }
+    })();
+    return () => controller.abort();
+  }, [auditSheetOpen, selectedClientId, canSeeArchived]);
+
+  // Only an audit that is in the current list counts: a choice left over from an earlier list (another client, or
+  // archived audits that are no longer loaded) is never shown or sent.
+  const copyOptions = copySourceOptions(audits, copyArchivedAudits);
+  const effectiveCopyFrom = effectiveCopySource(copyOptions, newAuditCopyFrom);
 
   useEffect(() => {
     archivedControllerRef.current?.abort();
@@ -372,6 +411,7 @@ export default function HomePage() {
           name: newAuditName,
           auditDate: newAuditDate,
           certGoalLevel: Number(newAuditCertGoalLevel || "3"),
+          copyFromAuditId: copyFromAuditIdOf(effectiveCopyFrom),
         }),
       });
 
@@ -407,6 +447,12 @@ export default function HomePage() {
               setDate: setNewAuditDate,
               certGoalLevel: newAuditCertGoalLevel,
               setCertGoalLevel: setNewAuditCertGoalLevel,
+            }}
+            copy={{
+              options: copyOptions,
+              value: effectiveCopyFrom,
+              setValue: setNewAuditCopyFrom,
+              notice: copyArchivedNotice,
             }}
           />
         }

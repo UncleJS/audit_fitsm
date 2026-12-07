@@ -21,6 +21,7 @@ import {
   invalidRequestPayload,
   isDuplicateKeyError,
   isSystemAdmin,
+  logSecurityEvent,
   notFound,
   recordAuditEvent,
   scopeTargetsSchema,
@@ -60,6 +61,112 @@ const insertAssessmentEvent = async (
 
 const AUDIT_LOCKED_MESSAGE = "Audit is completed and locked for non-lead roles";
 const DUPLICATE_AUDIT_NAME_MESSAGE = "An audit with this name already exists for this client";
+
+const SOURCE_AUDIT_NOT_FOUND_MESSAGE = "Source audit not found";
+
+/** Rows copied into a new audit from its copy source, recorded in its audit_copied event. */
+type AuditCopyCounts = { scopeTargets: number; assessments: number; detailResponses: number };
+
+/**
+ * Overlays the working content of `sourceAuditId` onto `newAuditId`, which already holds the default rows of a new
+ * audit, in the caller's transaction. Copied: active scope targets (cert goal, custom goal, scope), active assessments
+ * (score, comment, evidence text, the PII redaction mark) and active detail responses (response and note text), each
+ * only for catalog entries that are still active; a score that has since been archived keeps the default
+ * 'Select …' score. Conclusions, notes, assessment history, audit events and PDF exports are not copied. Rows keep
+ * row_version 1 and the creation defaults (UTC_TIMESTAMP(3)), updated by the caller.
+ *
+ * Locking: the caller holds a shared lock on the source audit row, which every write to its rows must lock first, so
+ * the plain (non-locking, MVCC) reads below see its committed state. The transaction's read view is opened by the
+ * first plain SELECT, which runs after that lock is taken. No locking read touches the audit_* child tables: new rows
+ * are found with a plain read and changed by primary key, so no gap or next-key lock is taken on their audit_id
+ * indexes and concurrent creates in other clients are never blocked or deadlocked by a copy.
+ */
+const copyAuditContent = async (
+  conn: Queryable,
+  sourceAuditId: number,
+  newAuditId: number,
+  actorUserId: number,
+): Promise<AuditCopyCounts> => {
+  const [sourceTargets] = await conn.query<RowDataPacket[]>(
+    `SELECT st.process_id, st.cert_goal_level, st.custom_goal_level, st.scope_option_id
+     FROM audit_scope_targets st
+     JOIN processes p ON p.id = st.process_id AND p.archived_UTC IS NULL
+     JOIN scope_options so ON so.id = st.scope_option_id AND so.archived_UTC IS NULL
+     WHERE st.audit_id = ? AND st.archived_UTC IS NULL`,
+    [sourceAuditId],
+  );
+  const [newTargets] = await conn.query<RowDataPacket[]>(
+    "SELECT id, process_id FROM audit_scope_targets WHERE audit_id = ? AND archived_UTC IS NULL",
+    [newAuditId],
+  );
+  const targetIdByProcess = new Map(newTargets.map((row) => [String(row.process_id), Number(row.id)]));
+  for (const row of sourceTargets) {
+    const targetId = targetIdByProcess.get(String(row.process_id));
+    if (targetId === undefined) {
+      // No default row (the IN_SCOPE option is archived): insert the copied target instead.
+      await conn.execute(
+        `INSERT INTO audit_scope_targets
+           (audit_id, process_id, cert_goal_level, custom_goal_level, scope_option_id, updated_by)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [newAuditId, row.process_id, row.cert_goal_level, row.custom_goal_level, row.scope_option_id, actorUserId],
+      );
+    } else {
+      await conn.execute(
+        "UPDATE audit_scope_targets SET cert_goal_level = ?, custom_goal_level = ?, scope_option_id = ? WHERE id = ?",
+        [row.cert_goal_level, row.custom_goal_level, row.scope_option_id, targetId],
+      );
+    }
+  }
+
+  const [sourceAssessments] = await conn.query<RowDataPacket[]>(
+    `SELECT aa.requirement_id, cs.id AS score_id, aa.comment_text, aa.evidence_text, aa.pii_redacted_UTC
+     FROM audit_assessments aa
+     JOIN requirements r ON r.id = aa.requirement_id AND r.archived_UTC IS NULL
+     LEFT JOIN capability_scores cs ON cs.id = aa.capability_score_id AND cs.archived_UTC IS NULL
+     WHERE aa.audit_id = ? AND aa.archived_UTC IS NULL`,
+    [sourceAuditId],
+  );
+  const [newAssessments] = await conn.query<RowDataPacket[]>(
+    "SELECT id, requirement_id, capability_score_id FROM audit_assessments WHERE audit_id = ? AND archived_UTC IS NULL",
+    [newAuditId],
+  );
+  const assessmentByRequirement = new Map(newAssessments.map((row) => [String(row.requirement_id), row]));
+  let assessments = 0;
+  for (const row of sourceAssessments) {
+    const target = assessmentByRequirement.get(String(row.requirement_id));
+    if (!target) continue;
+    assessments += 1;
+    const scoreId = row.score_id ?? target.capability_score_id;
+    const unchanged =
+      String(scoreId) === String(target.capability_score_id) &&
+      row.comment_text === null &&
+      row.evidence_text === null &&
+      row.pii_redacted_UTC === null;
+    if (unchanged) continue;
+    await conn.execute(
+      "UPDATE audit_assessments SET capability_score_id = ?, comment_text = ?, evidence_text = ?, pii_redacted_UTC = ? WHERE id = ?",
+      [scoreId, row.comment_text, row.evidence_text, row.pii_redacted_UTC, target.id],
+    );
+  }
+
+  // A new audit has no detail responses, so these are plain inserts.
+  const [sourceDetails] = await conn.query<RowDataPacket[]>(
+    `SELECT adr.field_id, adr.response_text, adr.note_text
+     FROM audit_detail_responses adr
+     JOIN audit_detail_fields adf ON adf.id = adr.field_id AND adf.archived_UTC IS NULL
+     WHERE adr.audit_id = ? AND adr.archived_UTC IS NULL`,
+    [sourceAuditId],
+  );
+  for (const row of sourceDetails) {
+    await conn.execute(
+      `INSERT INTO audit_detail_responses (audit_id, field_id, response_text, note_text, updated_by)
+       VALUES (?, ?, ?, ?, ?)`,
+      [newAuditId, row.field_id, row.response_text, row.note_text, actorUserId],
+    );
+  }
+
+  return { scopeTargets: sourceTargets.length, assessments, detailResponses: sourceDetails.length };
+};
 
 // Raised inside a write transaction when the locked audit row no longer permits the write.
 class AuditWriteRejected extends Error {
@@ -209,10 +316,36 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         return { error: "Invalid audit payload", details: parsed.error.flatten() };
       }
       const payload = parsed.data;
+      const sourceAuditId = payload.copyFromAuditId ?? null;
 
-      let auditId: number;
+      // A source in another client gets the same 404 as a missing one, so audit IDs of other clients cannot be
+      // probed. This check runs outside the transaction and takes no lock, so another client's audit is never locked
+      // (and the transaction's read view is not opened before the source lock below). org_id never changes.
+      if (sourceAuditId !== null) {
+        const [sourceOrgRows] = await db.query<RowDataPacket[]>("SELECT org_id FROM audits WHERE id = ? LIMIT 1", [
+          sourceAuditId,
+        ]);
+        if (!sourceOrgRows.length || Number(sourceOrgRows[0].org_id) !== orgId) {
+          set.status = 404;
+          return { error: SOURCE_AUDIT_NOT_FOUND_MESSAGE };
+        }
+      }
+
+      let created: { auditId: number; copied: AuditCopyCounts | null };
       try {
-        auditId = await withTransaction(async (conn) => {
+        created = await withTransaction(async (conn) => {
+          // Copy source first, then the client: the audit-then-client lock order of every audit write. The shared
+          // lock keeps the source from being edited, archived, restored or changing status until the copy commits.
+          // It must be the first statement of the transaction (see copyAuditContent). The source may be archived or
+          // completed.
+          if (sourceAuditId !== null) {
+            const [sourceRows] = await conn.query<RowDataPacket[]>(
+              "SELECT id FROM audits WHERE id = ? AND org_id = ? LIMIT 1 LOCK IN SHARE MODE",
+              [sourceAuditId, orgId],
+            );
+            if (!sourceRows.length) throw new AuditWriteRejected(404, SOURCE_AUDIT_NOT_FOUND_MESSAGE);
+          }
+
           // Shared lock: the org cannot be archived while the audit is being created in it.
           const [orgRows] = await conn.query<RowDataPacket[]>(
             "SELECT archived_UTC FROM organizations WHERE id = ? LIMIT 1 LOCK IN SHARE MODE",
@@ -260,7 +393,24 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
            WHERE r.archived_UTC IS NULL`,
             [newAuditId, selectScoreId, auth.sub],
           );
-          return newAuditId;
+
+          // A copy starts from exactly these defaults, then overlays the source's rows on them, so processes and
+          // requirements the source has no active row for keep the defaults (certGoalLevel, 'Select …').
+          if (sourceAuditId === null) return { auditId: newAuditId, copied: null };
+          const copied = await copyAuditContent(conn, sourceAuditId, newAuditId, auth.sub);
+          // Only the source ID is recorded: the activity log is visible to every role of the new audit, and the
+          // source may be archived (hidden from viewers and auditors).
+          await recordAuditEvent(
+            newAuditId,
+            "audit_copied",
+            auth.sub,
+            null,
+            { copiedFromAuditId: sourceAuditId, ...copied },
+            "audit",
+            String(sourceAuditId),
+            conn,
+          );
+          return { auditId: newAuditId, copied };
         });
       } catch (error) {
         if (error instanceof AuditWriteRejected) {
@@ -274,8 +424,17 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         throw error;
       }
 
+      if (created.copied) {
+        logSecurityEvent("audit_copied", {
+          actor: auth.sub,
+          org: orgId,
+          source: sourceAuditId,
+          audit: created.auditId,
+        });
+      }
+
       set.status = 201;
-      return { id: auditId };
+      return { id: created.auditId };
     })
     .put("/audits/:auditId/status", async ({ auth, params, body, set }) => {
       const auditId = Number(params.auditId);

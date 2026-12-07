@@ -1357,7 +1357,13 @@
                   "certGoalLevel": {
                     "$ref": "#/components/schemas/GoalLevel",
                     "default": 3,
-                    "description": "Applied to every process target at creation (default 3)"
+                    "description": "Applied to every process target at creation (default 3). With copyFromAuditId, only to the active processes the source audit has no active target for"
+                  },
+                  "copyFromAuditId": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991,
+                    "description": "Optional. Pre-fill the new audit from this audit of the same client (it may be completed or archived): its scope targets, assessments (score, comment, evidence text) and detail responses are copied; the conclusion, notes, history, activity and PDF exports are not. The new audit starts as draft. An ID that is missing or belongs to another client returns 404 {error: 'Source audit not found'}"
                   }
                 }
               }
@@ -1366,7 +1372,7 @@
         },
         "responses": {
           "201": {
-            "description": "Created"
+            "description": "Created; returns {id}. A copy records an audit_copied event on the new audit"
           },
           "403": {
             "description": "Forbidden, or missing CSRF header"
@@ -1388,7 +1394,7 @@
             "$ref": "#/components/responses/PayloadTooLarge"
           },
           "404": {
-            "description": "Org not found, or archived (non-system-admins)",
+            "description": "Org not found, or archived (non-system-admins); or copyFromAuditId is missing or not an audit of this org ({error: 'Source audit not found'})",
             "content": {
               "application/json": {
                 "schema": {
@@ -1401,7 +1407,7 @@
             "$ref": "#/components/responses/Unauthorized"
           }
         },
-        "description": "auditDate must be a real yyyy-MM-dd date with a year from 1900 to 2999."
+        "description": "auditDate must be a real yyyy-MM-dd date with a year from 1900 to 2999. Needs lead_auditor, org_admin or system admin in the org. copyFromAuditId copies a previous audit of the same org (for re-audits) in the same transaction."
       }
     },
     "/audits/{auditId}": {

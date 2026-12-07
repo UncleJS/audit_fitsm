@@ -428,10 +428,16 @@ const auditDate = z.string().refine(isRealCalendarDate, {
   message: `auditDate must be a real calendar date (yyyy-MM-dd, years ${MIN_AUDIT_YEAR}-${MAX_AUDIT_YEAR})`,
 });
 
+/**
+ * POST /orgs/:orgId/audits. With copyFromAuditId the new audit is pre-filled from that audit of the same client
+ * (scope targets, assessments, detail responses); certGoalLevel then only applies to processes the source has no
+ * active target for.
+ */
 export const createAuditSchema = z.object({
   name: trimmedName(255),
   auditDate,
   certGoalLevel: goalLevel.default(3),
+  copyFromAuditId: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
 });
 
 /** PUT /audits/:auditId: the create validators, both fields optional, at least one required. */

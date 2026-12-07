@@ -12,7 +12,8 @@
 //   E  authentication / authorization (tokens, CSRF, IDOR, takeover, enumeration, cache headers)
 //   F  resource abuse (rate limits, preflight, export spam, floods) - runs last
 //
-// Environment: API_BASE_URL (alias TEST_API_URL), TEST_ADMIN_EMAIL, TEST_ADMIN_PASSWORD.
+// Environment: API_BASE_URL (alias TEST_API_URL), TEST_ADMIN_EMAIL, TEST_ADMIN_PASSWORD. DB_HOST, DB_PORT, DB_USER,
+// DB_PASSWORD and DB_NAME (as in the API container) enable the few cases that change the catalog directly.
 // ADVERSARIAL_SKIP_LOGIN_FLOOD=1 skips the login flood (it fills the per-IP login bucket for 15 minutes).
 // Login and PDF-export buckets live in MariaDB (rate_limit_buckets), so restarting the API does NOT clear them:
 // a re-run from the same client IP within the login window can fail at its first logins with 429. Wait for the
@@ -41,6 +42,37 @@ const fail = (message: string): never => {
 };
 const skip = (reason: string): never => {
   throw new SkipCase(reason);
+};
+
+type DirectDb = { query: (sql: string, params?: unknown[]) => Promise<[any[], unknown]> };
+let directDbConn: DirectDb | null | undefined;
+/**
+ * A direct database connection for the few cases that need catalog changes no API offers (DB_* environment, as in
+ * the API container). Cases that need it are skipped when DB_PASSWORD is unset or the database is unreachable.
+ */
+const directDb = async (): Promise<DirectDb> => {
+  if (directDbConn === undefined) {
+    directDbConn = null;
+    if (process.env.DB_PASSWORD) {
+      try {
+        const mysql = await import("mysql2/promise");
+        const conn = await mysql.createConnection({
+          host: process.env.DB_HOST ?? "127.0.0.1",
+          port: Number(process.env.DB_PORT ?? 3306),
+          user: process.env.DB_USER ?? "audit_app",
+          password: process.env.DB_PASSWORD,
+          database: process.env.DB_NAME ?? "audit_fitsm",
+          dateStrings: true,
+          timezone: "Z",
+        });
+        await conn.query("SET time_zone = '+00:00'");
+        directDbConn = conn as unknown as DirectDb;
+      } catch {
+        directDbConn = null;
+      }
+    }
+  }
+  return directDbConn ?? skip("no direct database access (DB_PASSWORD unset or the database unreachable)");
 };
 
 const pad2 = (value: number): string => String(value).padStart(2, "0");
@@ -1884,6 +1916,377 @@ const main = async (): Promise<void> => {
     );
   });
 
+  // ================================================================ copy an audit from a previous one
+  // POST /orgs/:orgId/audits with copyFromAuditId needs lead_auditor in the org; the source must be an audit of the
+  // same client (it may be completed or archived). Any other source ID answers 404 with the same body.
+  type CopyGroup = Group & { customGoalLevel: number | null; scopeCode: string };
+  /** The parts of a workspace a copy carries over (and that must stay unchanged on the source). */
+  const copySnapshot = (ws: Workspace) => ({
+    scope: (ws.groupedProcesses as CopyGroup[]).map((g) => [
+      g.processCode,
+      g.certGoalLevel,
+      g.customGoalLevel,
+      g.scopeCode,
+    ]),
+    assessments: allRequirements(ws).map((r) => [r.requirementCode, r.scoreLabel, r.commentText, r.evidenceText]),
+    details: ws.details.map((d) => [d.field_key, d.response_text, d.note_text]),
+  });
+  const sourceState = async (auditId: number) => {
+    const ws = await getWorkspace(auditId);
+    return JSON.stringify({
+      audit: [ws.audit.name, ws.audit.status, ws.audit.audit_date_UTC],
+      ...copySnapshot(ws),
+      versions: [allRequirements(ws).map((r) => r.version), ws.details.map((d) => d.version ?? null)],
+      conclusion: [ws.conclusion.conclusion_text, ws.conclusion.version ?? null],
+    });
+  };
+  const copyAudit = (orgId: number, body: Record<string, unknown>, session = sessions.lead_auditor, csrf = true) =>
+    api("POST", `/orgs/${orgId}/audits`, { session, body: { auditDate: "2027-06-15", ...body }, csrf });
+
+  const copySrc = await createAudit(orgA, `ADV copy source ${stamp}`);
+  // The scored requirements sit outside the process that is set out of scope.
+  const copyProcess = processCodes[processCodes.length - 1];
+  const copySrcReqs = (await getWorkspace(copySrc)).groupedProcesses
+    .filter((g) => g.processCode !== copyProcess)
+    .flatMap((g) => g.requirements);
+  const [cReq1, cReq2, cReq3] = copySrcReqs;
+  let copySeeded = false;
+  await check("D", "copy: seed the source (scope, scores, texts, details, conclusion, completed)", async () => {
+    expectOk(
+      await api("PUT", `/audits/${copySrc}/scope-targets`, {
+        session: adminSession,
+        body: {
+          items: [{ processCode: copyProcess, certGoalLevel: 2, customGoalLevel: 4, scopeCode: "OUT_OF_SCOPE" }],
+        },
+      }),
+      "scope",
+    );
+    await setStatus(copySrc, "in_progress");
+    expectOk(
+      await api("PUT", `/audits/${copySrc}/assessments`, {
+        session: adminSession,
+        body: {
+          items: [
+            { requirementCode: cReq1.requirementCode, scoreLabel: "2", commentText: "src c1", evidenceText: "src e1" },
+            { requirementCode: cReq2.requirementCode, scoreLabel: "3", commentText: "src c2", evidenceText: null },
+            { requirementCode: cReq3.requirementCode, scoreLabel: "1", commentText: "src archived" },
+          ],
+        },
+      }),
+      "assessments",
+    );
+    expectOk(
+      await api("POST", `/assessments/${cReq3.assessmentId}/archive`, { session: adminSession }),
+      "archive one assessment",
+    );
+    expectOk(
+      await api("PUT", `/audits/${copySrc}/details`, {
+        session: adminSession,
+        body: { items: [{ fieldKey: detailKey, responseText: "src response", noteText: "src note" }] },
+      }),
+      "details",
+    );
+    expectOk(
+      await api("PUT", `/audits/${copySrc}/conclusion`, { session: adminSession, body: { conclusionText: "src end" } }),
+      "conclusion",
+    );
+    await setStatus(copySrc, "completed");
+    copySeeded = true;
+  });
+
+  for (const role of ["viewer", "auditor"] as const) {
+    await check("B", `${role} copy of an audit of its own client -> 403`, async () => {
+      const res = await copyAudit(
+        orgA,
+        { name: `ADV copy ${role} ${stamp}`, copyFromAuditId: copySrc },
+        sessions[role],
+      );
+      expectStatus(res, 403, "copy");
+    });
+  }
+  await check("E", "copy source in another client, or missing -> 404 with the same body (no oracle)", async () => {
+    // Org admin of B copying A's audit into B, and a system admin doing the same.
+    const cross = await copyAudit(
+      orgB,
+      { name: `ADV copy cross ${stamp}`, copyFromAuditId: copySrc },
+      sessions.outsider,
+    );
+    expectStatus(cross, 404, "cross-client source (org_admin B)");
+    const missing = await copyAudit(
+      orgB,
+      { name: `ADV copy cross ${stamp}`, copyFromAuditId: 999_999_999 },
+      sessions.outsider,
+    );
+    expectStatus(missing, 404, "missing source");
+    if (cross.text !== missing.text) fail(`bodies differ: ${short(cross.text)} vs ${short(missing.text)}`);
+    const admin = await copyAudit(orgB, { name: `ADV copy cross ${stamp}`, copyFromAuditId: copySrc }, adminSession);
+    expectStatus(admin, 404, "cross-client source (system admin)");
+    if (admin.text !== missing.text) fail("system admin body differs");
+    // Into A with no role there: the normal create answer.
+    expectStatus(
+      await copyAudit(orgA, { name: `ADV copy cross ${stamp}`, copyFromAuditId: copySrc }, sessions.outsider),
+      403,
+      "outsider into A",
+    );
+    const bList = await api("GET", `/orgs/${orgB}/audits`, { session: adminSession });
+    if (bList.json.some((a: { name: string }) => a.name === `ADV copy cross ${stamp}`)) fail("an audit was created");
+  });
+  await check("E", "copy without the CSRF header -> 403, nothing created", async () => {
+    const res = await copyAudit(
+      orgA,
+      { name: `ADV copy csrf ${stamp}`, copyFromAuditId: copySrc },
+      sessions.lead_auditor,
+      false,
+    );
+    expectStatus(res, 403, "no CSRF header");
+    const list = await api("GET", `/orgs/${orgA}/audits`, { session: adminSession });
+    if (list.json.some((a: { name: string }) => a.name === `ADV copy csrf ${stamp}`)) fail("an audit was created");
+  });
+  await check("A", "copyFromAuditId: 0, -1, 1.5, a string, null, 2^53 -> 400", async () => {
+    for (const value of [0, -1, 1.5, String(copySrc), null, 2 ** 53]) {
+      const res = await copyAudit(orgA, { name: `ADV copy bad ${stamp}`, copyFromAuditId: value }, adminSession);
+      expectNoLeak(res, "copy");
+      expectStatus(res, 400, `copyFromAuditId ${JSON.stringify(value)}`);
+    }
+  });
+
+  let copyId = 0;
+  let sourceBefore = "";
+  await check(
+    "D",
+    "lead_auditor copies a completed audit -> 201, draft, content copied, source unchanged",
+    async () => {
+      if (!copySeeded) fail("the seed case failed");
+      sourceBefore = await sourceState(copySrc);
+      const res = await copyAudit(orgA, { name: `ADV copy ${stamp}`, copyFromAuditId: copySrc, certGoalLevel: 1 });
+      expectStatus(res, 201, "copy");
+      copyId = Number(res.json?.id);
+      if (!Number.isSafeInteger(copyId) || copyId === copySrc) fail(`body ${describe(res)}`);
+      const src = await getWorkspace(copySrc);
+      const ws = await getWorkspace(copyId);
+      if (ws.audit.status !== "draft") fail(`status ${ws.audit.status}`);
+      if (ws.audit.name !== `ADV copy ${stamp}` || !String(ws.audit.audit_date_UTC).startsWith("2027-06-15")) {
+        fail(`audit ${ws.audit.name} ${ws.audit.audit_date_UTC}`);
+      }
+      // cReq3 is archived on the source (so not in its workspace): the copy gets a fresh default row for it, like a
+      // new audit. Every other row matches the source.
+      const expected = copySnapshot(src);
+      const got = copySnapshot(ws);
+      if (JSON.stringify(got.scope) !== JSON.stringify(expected.scope)) fail("scope targets differ from the source");
+      if (JSON.stringify(got.details) !== JSON.stringify(expected.details)) fail("details differ from the source");
+      const srcRows = new Map(expected.assessments.map((row) => [row[0], row]));
+      for (const row of got.assessments) {
+        const want = row[0] === cReq3.requirementCode ? [row[0], "Select …", null, null] : srcRows.get(row[0]);
+        if (JSON.stringify(row) !== JSON.stringify(want)) fail(`assessment ${row[0]}: ${JSON.stringify(row)}`);
+      }
+      if (got.assessments.length !== allRequirements(src).length + 1) {
+        fail(`copy has ${got.assessments.length} assessments, source ${allRequirements(src).length} (+1 archived)`);
+      }
+      const r1 = requirementOf(ws, cReq1.requirementCode);
+      if (r1.scoreLabel !== "2" || r1.commentText !== "src c1" || r1.evidenceText !== "src e1")
+        fail("cReq1 not copied");
+      if (allRequirements(ws).some((r) => r.version !== 1)) fail("copied assessments do not start at version 1");
+      if (ws.details.some((d) => d.response_text !== null && d.version !== 1)) fail("copied details not at version 1");
+      const group = (ws.groupedProcesses as CopyGroup[]).find((g) => g.processCode === copyProcess);
+      if (group?.certGoalLevel !== 2 || group.customGoalLevel !== 4 || group.scopeCode !== "OUT_OF_SCOPE") {
+        fail(`scope of ${copyProcess}: ${JSON.stringify(group)}`);
+      }
+      if (ws.conclusion.conclusion_text !== null) fail("the conclusion was copied");
+      const events = ws.auditEvents;
+      const copied = events.find((e) => e.event_type === "audit_copied") ?? fail(`events ${JSON.stringify(events)}`);
+      if (events.some((e) => !["audit_copied", "audit_created"].includes(e.event_type))) fail("source events copied");
+      const raw = copied.new_value_json;
+      const value = typeof raw === "string" ? JSON.parse(raw) : (raw as Record<string, unknown>);
+      if ("copiedFromName" in value) fail("the source name is in the activity log");
+      if (value.copiedFromAuditId !== copySrc || value.assessments < 2 || value.detailResponses !== 1) {
+        fail(`event value ${JSON.stringify(value)}`);
+      }
+      const exports = await api("GET", `/audits/${copyId}/exports`, { session: adminSession });
+      expectOk(exports, "exports list");
+      if (!Array.isArray(exports.json) || exports.json.length !== 0) fail("PDF exports were copied");
+      if ((await sourceState(copySrc)) !== sourceBefore) fail("the source changed");
+    },
+  );
+  await check("D", "the copy is independent: editing it leaves the source unchanged", async () => {
+    if (!copyId) fail("the copy case failed");
+    const ws = await getWorkspace(copyId);
+    const r1 = requirementOf(ws, cReq1.requirementCode);
+    expectOk(
+      await api("PUT", `/audits/${copyId}/assessments`, {
+        session: sessions.lead_auditor,
+        body: {
+          items: [
+            {
+              requirementCode: cReq1.requirementCode,
+              scoreLabel: "4",
+              commentText: "copy c1",
+              baseVersion: r1.version,
+            },
+          ],
+        },
+      }),
+      "assessment edit",
+    );
+    expectOk(
+      await api("PUT", `/audits/${copyId}/details`, {
+        session: sessions.lead_auditor,
+        body: { items: [{ fieldKey: detailKey, responseText: "copy response" }] },
+      }),
+      "detail edit",
+    );
+    expectOk(
+      await api("PUT", `/audits/${copyId}/scope-targets`, {
+        session: sessions.lead_auditor,
+        body: { items: [{ processCode: copyProcess, certGoalLevel: 3, customGoalLevel: null, scopeCode: "IN_SCOPE" }] },
+      }),
+      "scope edit",
+    );
+    expectOk(
+      await api("POST", `/assessments/${requirementOf(ws, cReq2.requirementCode).assessmentId}/archive`, {
+        session: sessions.lead_auditor,
+      }),
+      "assessment archive",
+    );
+    expectOk(
+      await api("PUT", `/audits/${copyId}`, {
+        session: sessions.lead_auditor,
+        body: { name: `ADV copy renamed ${stamp}` },
+      }),
+      "rename",
+    );
+    if ((await sourceState(copySrc)) !== sourceBefore) fail("editing the copy changed the source");
+    if (requirementOf(await getWorkspace(copyId), cReq1.requirementCode).commentText !== "copy c1") fail("edit lost");
+  });
+  await check("D", "copy onto an active audit's name -> 409, nothing created", async () => {
+    const before = await api("GET", `/orgs/${orgA}/audits`, { session: adminSession });
+    const res = await copyAudit(orgA, { name: `ADV copy source ${stamp}`, copyFromAuditId: copySrc });
+    expectStatus(res, 409, "duplicate name");
+    const after = await api("GET", `/orgs/${orgA}/audits`, { session: adminSession });
+    if (after.json.length !== before.json.length) fail("an audit was created");
+  });
+  await check("D", "org_admin copies an archived source -> 201; restore round-trip keeps the source", async () => {
+    if (!copySeeded) fail("the seed case failed");
+    expectOk(await api("POST", `/audits/${copySrc}/archive`, { session: sessions.lead_auditor }), "archive source");
+    const res = await copyAudit(
+      orgA,
+      { name: `ADV copy of archived ${stamp}`, copyFromAuditId: copySrc },
+      sessions.org_admin,
+    );
+    expectStatus(res, 201, "copy of an archived source");
+    const ws = await getWorkspace(Number(res.json?.id));
+    if (requirementOf(ws, cReq1.requirementCode).commentText !== "src c1") fail("archived source not copied");
+    // Viewers and auditors cannot copy it either, and a client B member still gets 404.
+    expectStatus(
+      await copyAudit(orgA, { name: `ADV copy x ${stamp}`, copyFromAuditId: copySrc }, sessions.auditor),
+      403,
+      "auditor",
+    );
+    expectStatus(
+      await copyAudit(orgB, { name: `ADV copy x ${stamp}`, copyFromAuditId: copySrc }, sessions.outsider),
+      404,
+      "outsider",
+    );
+    expectOk(await api("POST", `/audits/${copySrc}/restore`, { session: sessions.lead_auditor }), "restore source");
+    if ((await sourceState(copySrc)) !== sourceBefore) fail("the source changed");
+  });
+
+  await check("D", "parallel plain creates in two clients and copies -> all 201, no 5xx", async () => {
+    const jobs: Array<Promise<ApiResponse>> = [];
+    for (let i = 0; i < 6; i += 1) {
+      for (const orgId of [orgA, orgB]) {
+        jobs.push(
+          api("POST", `/orgs/${orgId}/audits`, {
+            session: adminSession,
+            body: { name: `ADV parallel ${orgId}-${i} ${stamp}`, auditDate: "2027-01-01" },
+          }),
+        );
+      }
+    }
+    for (let i = 0; i < 3; i += 1) {
+      jobs.push(copyAudit(orgA, { name: `ADV parallel copy ${i} ${stamp}`, copyFromAuditId: copySrc }, adminSession));
+    }
+    const statuses = (await Promise.all(jobs)).map((res) => res.status);
+    if (statuses.some((status) => status !== 201)) fail(`statuses ${statuses.join(",")}`);
+  });
+
+  // The certGoalLevel fallback and catalog drift need a source without a target for an active process, and archived
+  // catalog rows. Neither has an API, so this case changes the database directly (and restores the catalog); it is
+  // skipped when the suite has no database access.
+  await check(
+    "D",
+    "copy: certGoalLevel fills processes without a source target; archived catalog rows drop or fall back",
+    async () => {
+      const sql = await directDb();
+      const src = await createAudit(orgA, `ADV drift source ${stamp}`);
+      const groups = (await getWorkspace(src)).groupedProcesses.filter((g) => g.requirements.length > 0);
+      if (groups.length < 3) skip("needs three processes with requirements");
+      const [noTarget, scored, dropped] = groups;
+      const rScore = scored.requirements[0];
+      const rDrop = dropped.requirements[0];
+      expectOk(
+        await api("PUT", `/audits/${src}/assessments`, {
+          session: adminSession,
+          body: {
+            items: [
+              { requirementCode: rScore.requirementCode, scoreLabel: "2", commentText: "drift kept" },
+              { requirementCode: rDrop.requirementCode, scoreLabel: "3", commentText: "drift dropped" },
+            ],
+          },
+        }),
+        "seed",
+      );
+      await sql.query(
+        `UPDATE audit_scope_targets SET archived_UTC = UTC_TIMESTAMP(3)
+       WHERE audit_id = ? AND archived_UTC IS NULL
+         AND process_id = (SELECT id FROM processes WHERE code = ? AND archived_UTC IS NULL)`,
+        [src, noTarget.processCode],
+      );
+      const [scoreRows] = await sql.query(
+        "SELECT id FROM capability_scores WHERE label = '2' AND archived_UTC IS NULL",
+      );
+      const [reqRows] = await sql.query("SELECT id FROM requirements WHERE code = ? AND archived_UTC IS NULL", [
+        rDrop.requirementCode,
+      ]);
+      const scoreId = Number(scoreRows[0]?.id ?? fail("score 2 missing"));
+      const reqId = Number(reqRows[0]?.id ?? fail("requirement missing"));
+      let copyId = 0;
+      try {
+        await sql.query("UPDATE capability_scores SET archived_UTC = UTC_TIMESTAMP(3) WHERE id = ?", [scoreId]);
+        await sql.query("UPDATE requirements SET archived_UTC = UTC_TIMESTAMP(3) WHERE id = ?", [reqId]);
+        const res = await copyAudit(orgA, { name: `ADV drift copy ${stamp}`, copyFromAuditId: src, certGoalLevel: 1 });
+        expectStatus(res, 201, "copy");
+        copyId = Number(res.json?.id);
+      } finally {
+        await sql.query("UPDATE capability_scores SET archived_UTC = NULL WHERE id = ?", [scoreId]);
+        await sql.query("UPDATE requirements SET archived_UTC = NULL WHERE id = ?", [reqId]);
+      }
+      const [targets] = await sql.query(
+        `SELECT p.code, st.cert_goal_level FROM audit_scope_targets st JOIN processes p ON p.id = st.process_id
+       WHERE st.audit_id = ? AND st.archived_UTC IS NULL`,
+        [copyId],
+      );
+      const goalOf = new Map(
+        (targets as Array<{ code: string; cert_goal_level: number }>).map((t) => [t.code, t.cert_goal_level]),
+      );
+      if (goalOf.get(noTarget.processCode) !== 1) fail(`no-target process goal ${goalOf.get(noTarget.processCode)}`);
+      if (goalOf.get(scored.processCode) !== 3) fail(`copied process goal ${goalOf.get(scored.processCode)}`);
+      const [rows] = await sql.query(
+        `SELECT r.code, cs.label, aa.comment_text FROM audit_assessments aa
+       JOIN requirements r ON r.id = aa.requirement_id
+       LEFT JOIN capability_scores cs ON cs.id = aa.capability_score_id
+       WHERE aa.audit_id = ? AND aa.archived_UTC IS NULL`,
+        [copyId],
+      );
+      const byCode = new Map(
+        (rows as Array<{ code: string; label: string; comment_text: string }>).map((r) => [r.code, r]),
+      );
+      const kept = byCode.get(rScore.requirementCode);
+      if (kept?.label !== "Select …" || kept.comment_text !== "drift kept")
+        fail(`archived score: ${JSON.stringify(kept)}`);
+      if (byCode.has(rDrop.requirementCode)) fail("an assessment of an archived requirement was copied");
+    },
+  );
+
   // Clients. Client D holds one audit and one member, so archiving it never affects the other cases.
   const orgD = await createClient(`ADV D ${stamp}`);
   const auditD = await createAudit(orgD, `ADV D audit ${stamp}`);
@@ -2037,6 +2440,29 @@ const main = async (): Promise<void> => {
     const eUsers = await api("GET", `/orgs/${orgE}/users`, { session: adminSession });
     const inE = (eUsers.json as Array<{ id: number; roles: string[] }>).find((u) => u.id === dMover);
     if (!inE?.roles.includes("viewer")) fail(`U not in E: ${describe(eUsers)}`);
+  });
+  await check("E", "copy from an archived client's audit into an active client -> 404 (cross-client)", async () => {
+    if (!clientArchived) fail("the archive case failed");
+    const intoA = await api("POST", `/orgs/${orgA}/audits`, {
+      session: adminSession,
+      body: { name: `ADV copy of D ${stamp}`, auditDate: "2027-06-15", copyFromAuditId: auditD },
+    });
+    expectStatus(intoA, 404, "system admin, source in archived client D, target A");
+    const missing = await api("POST", `/orgs/${orgA}/audits`, {
+      session: adminSession,
+      body: { name: `ADV copy of D ${stamp}`, auditDate: "2027-06-15", copyFromAuditId: 999_999_999 },
+    });
+    if (intoA.text !== missing.text) fail(`bodies differ: ${short(intoA.text)} vs ${short(missing.text)}`);
+  });
+  await check("E", "copy inside an archived client -> 409 (system admin), 403 (its former lead)", async () => {
+    if (!clientArchived) fail("the archive case failed");
+    const body = { name: `ADV copy in D ${stamp}`, auditDate: "2027-06-15", copyFromAuditId: auditD };
+    const admin = await api("POST", `/orgs/${orgD}/audits`, { session: adminSession, body });
+    expectStatus(admin, 409, "system admin");
+    if (admin.json?.error !== "Organisation is archived") fail(`body ${describe(admin)}`);
+    expectStatus(await api("POST", `/orgs/${orgD}/audits`, { session: dSession, body }), 403, "former lead of D");
+    const list = await api("GET", `/orgs/${orgD}/audits`, { session: adminSession });
+    expectStatus(list, 404, "client D stays unreachable");
   });
   await check("D", "audit restore in an archived client -> 404", async () => {
     if (!clientArchived) fail("the archive case failed");

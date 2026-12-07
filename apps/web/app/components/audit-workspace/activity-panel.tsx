@@ -25,6 +25,7 @@ export const auditEventLabel = (eventType: string): string => {
   if (eventType === "audit_updated") return "Audit details edited";
   if (eventType === "audit_archived") return "Audit archived";
   if (eventType === "audit_restored") return "Audit restored";
+  if (eventType === "audit_copied") return "Audit created as a copy";
   return eventType;
 };
 
@@ -57,6 +58,17 @@ export const auditEventSummary = (event: any): string => {
 
   if (event.event_type === "audit_archived") return "Hidden from lists, reads and exports";
   if (event.event_type === "audit_restored") return "Back in the audit list";
+
+  if (event.event_type === "audit_copied") {
+    // Only the source ID is stored: the source may be archived and hidden from some readers of this log.
+    const source = `audit #${newValue?.copiedFromAuditId ?? event.entity_key ?? "?"}`;
+    const counts = [
+      `${Number(newValue?.scopeTargets ?? 0)} scope targets`,
+      `${Number(newValue?.assessments ?? 0)} assessments`,
+      `${Number(newValue?.detailResponses ?? 0)} audit details`,
+    ].join(", ");
+    return `Copied from ${source}: ${counts}`;
+  }
 
   if (event.event_type === "assessment_archived" || event.event_type === "assessment_restored") {
     return `Assessment #${event.entity_key || "?"}`;
