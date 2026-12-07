@@ -228,6 +228,75 @@
             "minimum": 1
           }
         }
+      },
+      "Attachment": {
+        "type": "object",
+        "required": [
+          "id",
+          "assessmentId",
+          "auditId",
+          "fileName",
+          "contentType",
+          "sizeBytes",
+          "sha256",
+          "scanStatus",
+          "rowVersion",
+          "uploadedBy",
+          "uploadedByName",
+          "createdUTC"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "assessmentId": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "auditId": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "fileName": {
+            "type": "string",
+            "description": "Cleaned display name; the extension always matches contentType"
+          },
+          "contentType": {
+            "type": "string",
+            "enum": ["application/pdf", "image/png", "image/jpeg", "text/plain"],
+            "description": "Sniffed from the bytes, never taken from the client"
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "scanStatus": {
+            "type": "string",
+            "enum": ["not_scanned", "pending", "clean", "infected", "error"]
+          },
+          "rowVersion": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Send as baseVersion on DELETE to guard against a concurrent change"
+          },
+          "uploadedBy": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "uploadedByName": {
+            "type": ["string", "null"]
+          },
+          "createdUTC": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "ISO 8601 UTC with milliseconds and Z"
+          }
+        }
       }
     },
     "parameters": {
@@ -3078,6 +3147,416 @@
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
+          }
+        }
+      }
+    },
+    "/assessments/{assessmentId}/attachments": {
+      "get": {
+        "summary": "List the active evidence attachments of one assessment",
+        "description": "Viewer and above. Archived assessments, audits and clients answer 404 (their files are kept and come back on restore).",
+        "parameters": [
+          {
+            "name": "assessmentId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "description": "Positive integer ID; anything else returns 400"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Attachments, oldest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Attachment"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "post": {
+        "summary": "Upload one evidence file to an assessment",
+        "description": "Auditor and above; a completed audit takes uploads from lead auditors and above only (409 otherwise). The request body is the raw file (no multipart). Accepted: PDF, PNG, JPEG (magic bytes) and UTF-8 plain text without NUL bytes; the first 1 KiB must not contain <html, <script, <svg or <!doctype (for text also <?xml), and a file with a ZIP end-of-central-directory record in its last 64 KiB is refused. The part of fileName after the last dot is an extension only if it is a known one (.pdf; .png; .jpg/.jpeg; .txt/.text/.log); a known extension must belong to the sniffed type (415 otherwise), any other suffix stays part of the name and the canonical extension is appended. The stored name uses the canonical extension. Without a session cookie the request gets 401 before its body is read. Limits: EVIDENCE_MAX_FILE_BYTES per file (413), EVIDENCE_MAX_PER_ASSESSMENT files per assessment, EVIDENCE_AUDIT_QUOTA_BYTES per audit and EVIDENCE_ORG_QUOTA_BYTES per client (409), EVIDENCE_MAX_IN_FLIGHT_PER_USER and EVIDENCE_MAX_IN_FLIGHT_TOTAL uploads in flight (429), and a free-space floor on the evidence volume (507). The same file (sha256) cannot be attached twice to one assessment (409). Every response closes the connection.",
+        "parameters": [
+          {
+            "name": "assessmentId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "description": "Positive integer ID; anything else returns 400"
+          },
+          {
+            "name": "fileName",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "description": "Client file name. Cleaned before storing (NFC, last path segment only, control/bidi/path characters and leading dots removed, length capped, Windows device names prefixed with _)."
+          },
+          {
+            "name": "Content-Type",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": ["application/octet-stream"]
+            }
+          },
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Stored attachment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Attachment"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid assessment ID, or fileName missing or longer than 1024 characters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Role below auditor, or missing CSRF header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Audit completed and caller below lead auditor, file already attached to this assessment, or a per-assessment / per-audit / per-client quota is used up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "File larger than EVIDENCE_MAX_FILE_BYTES (declared or streamed)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Content-Type is not application/octet-stream, the file is empty or not an accepted type, looks like HTML/SVG/XML, embeds an archive, or its extension does not match its content",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user attachment write limit (EVIDENCE_UPLOAD_LIMIT per EVIDENCE_UPLOAD_WINDOW_SEC, shared by uploads and removals) reached, the user already has EVIDENCE_MAX_IN_FLIGHT_PER_USER uploads in flight, or the server already has EVIDENCE_MAX_IN_FLIGHT_TOTAL uploads in flight; see retry-after",
+            "headers": {
+              "retry-after": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "The evidence volume would drop below its free-space floor (the larger of EVIDENCE_MIN_FREE_BYTES and EVIDENCE_MIN_FREE_PERCENT of the volume), counting EVIDENCE_MAX_FILE_BYTES for every other upload in flight",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/assessments/{assessmentId}/attachments/{attachmentId}/download": {
+      "get": {
+        "summary": "Download one evidence attachment",
+        "description": "Viewer and above. The attachment must belong to the assessment, and the assessment, audit and client must be active; every failure (wrong pair, no role, archived, missing file) is the same 404. Sent as an attachment with a UTF-8 filename*, nosniff, no-store and Content-Security-Policy: default-src 'none'; sandbox.",
+        "parameters": [
+          {
+            "name": "assessmentId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "description": "Positive integer ID; anything else returns 400"
+          },
+          {
+            "name": "attachmentId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "description": "Positive integer ID; anything else returns 400"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The stored bytes, with the sniffed content type (text as text/plain; charset=utf-8)",
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidId"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/assessments/{assessmentId}/attachments/{attachmentId}": {
+      "delete": {
+        "summary": "Remove one evidence attachment",
+        "description": "The uploader (auditor and above) or any lead auditor and above. A completed audit only lets lead auditors and above remove (409 otherwise). The row is archived and the file deleted after commit; the removal is recorded in the assessment and audit history.",
+        "parameters": [
+          {
+            "name": "assessmentId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "description": "Positive integer ID; anything else returns 400"
+          },
+          {
+            "name": "attachmentId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "description": "Positive integer ID; anything else returns 400"
+          },
+          {
+            "name": "baseVersion",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            "description": "The attachment's rowVersion; when sent and stale, nothing is removed (409)"
+          },
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["removed"],
+                  "properties": {
+                    "removed": {
+                      "type": "boolean",
+                      "enum": [true]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid path ID or baseVersion",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not the uploader and below lead auditor, or missing CSRF header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Audit completed and caller below lead auditor, or baseVersion is stale",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "required": ["error", "conflicts"],
+                      "properties": {
+                        "error": {
+                          "type": "string",
+                          "enum": ["Conflict"]
+                        },
+                        "conflicts": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "attachmentId": {
+                                "type": "integer"
+                              },
+                              "rowVersion": {
+                                "type": "integer"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user attachment write limit (EVIDENCE_UPLOAD_LIMIT per EVIDENCE_UPLOAD_WINDOW_SEC, shared by uploads and removals) reached; see retry-after",
+            "headers": {
+              "retry-after": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }

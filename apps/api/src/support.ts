@@ -8,6 +8,7 @@ import { z } from "zod";
 import { config } from "./config";
 import { rowsToCsv } from "./csv";
 import { getDb, isDuplicateKeyError, type Queryable, withTransaction } from "./db";
+import { EVIDENCE_DOWNLOAD_CSP, isEvidenceDownloadPath } from "./evidence-store";
 import { passwordText } from "./password-policy";
 import { contentDispositionAttachment, resolveExportPath, safeFileSegment } from "./paths";
 import { buildAuditPdfReport } from "./pdf-report";
@@ -206,7 +207,8 @@ export const recordAuditEvent = async (
 
 export const getContentSecurityPolicy = (request: Request): string => {
   const pathname = new URL(request.url).pathname;
-  return pathname === "/docs" ? swaggerCsp : defaultCsp;
+  if (pathname === "/docs") return swaggerCsp;
+  return isEvidenceDownloadPath(pathname) ? EVIDENCE_DOWNLOAD_CSP : defaultCsp;
 };
 
 export const applyCorsHeaders = (set: { headers: Record<string, string | number> }, request: Request): void => {
@@ -272,14 +274,15 @@ export const ACTIVE_ROLE_ROWS_SQL = `SELECT our.org_id, r.code AS role_code
 /**
  * Whether the org exists and is not archived. A system admin passes every org role check, so org-scoped routes
  * call this to answer 404 for a missing or archived client instead of acting on it. With `lock`, the row is
- * share-locked for the rest of the transaction, so the client cannot be archived until it commits.
+ * share- (or exclusively) locked for the rest of the transaction, so the client cannot be archived until it
+ * commits.
  */
 export const activeOrgExists = async (
   orgId: number,
   executor: Queryable = db,
-  lock: "share" | "none" = "none",
+  lock: "share" | "update" | "none" = "none",
 ): Promise<boolean> => {
-  const lockClause = lock === "share" ? " LOCK IN SHARE MODE" : "";
+  const lockClause = lock === "share" ? " LOCK IN SHARE MODE" : lock === "update" ? " FOR UPDATE" : "";
   const [rows] = await executor.query<RowDataPacket[]>(
     `SELECT id FROM organizations WHERE id = ? AND archived_UTC IS NULL LIMIT 1${lockClause}`,
     [orgId],

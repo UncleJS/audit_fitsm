@@ -48,6 +48,7 @@ DEV_VOLUME="${PROJECT_PREFIX}-dev-ci"
 DB_VOLUME="${PROJECT_PREFIX}-db-ci"
 BUN_CACHE_VOLUME="${PROJECT_PREFIX}-bun-cache-ci"
 EXPORTS_VOLUME="${PROJECT_PREFIX}-exports-ci"
+EVIDENCE_VOLUME="${PROJECT_PREFIX}-evidence-ci"
 BACKUPS_VOLUME="${PROJECT_PREFIX}-backups-ci"
 CI_DB_PASSWORD_SECRET="${CI_SECRETS[0]}"
 CI_DB_ROOT_SECRET="${CI_SECRETS[1]}"
@@ -100,7 +101,7 @@ printf "[ci] building %s\n" "${CI_DEV_IMAGE}"
 podman build --label "${PROJECT_LABEL}" -t "${CI_DEV_IMAGE}" -f Containerfile .
 
 printf "[ci] creating named volumes\n"
-for v in "${DEV_VOLUME}" "${DB_VOLUME}" "${BUN_CACHE_VOLUME}" "${EXPORTS_VOLUME}" "${BACKUPS_VOLUME}"; do
+for v in "${DEV_VOLUME}" "${DB_VOLUME}" "${BUN_CACHE_VOLUME}" "${EXPORTS_VOLUME}" "${EVIDENCE_VOLUME}" "${BACKUPS_VOLUME}"; do
   podman volume create --label "${PROJECT_LABEL}" "${v}" >/dev/null
 done
 
@@ -135,6 +136,7 @@ podman run -d --name "${DEV_CTR}" \
   -e DB_NAME="${DB_NAME}" \
   -e APP_PORT="${INTERNAL_APP_PORT}" \
   -e EXPORTS_DIR=/workspace/data/exports \
+  -e EVIDENCE_DIR=/workspace/data/evidence \
   -e BACKUPS_DIR=/workspace/data/backups \
   "${CI_API_ENV_ARGS[@]}" \
   --secret "${CI_DB_PASSWORD_SECRET},type=env,target=DB_PASSWORD" \
@@ -142,6 +144,7 @@ podman run -d --name "${DEV_CTR}" \
   -v "${DEV_VOLUME}:/workspace/.dev-volume:Z,U" \
   -v "${BUN_CACHE_VOLUME}:/home/app/.bun/install/cache:Z,U" \
   -v "${EXPORTS_VOLUME}:/workspace/data/exports:Z,U" \
+  -v "${EVIDENCE_VOLUME}:/workspace/data/evidence:Z,U" \
   -v "${BACKUPS_VOLUME}:/workspace/data/backups:Z,U" \
   "${CI_DEV_IMAGE}" sleep infinity >/dev/null
 

@@ -41,6 +41,32 @@ export const config = {
     keep: Math.max(1, Math.floor(envNumber("PDF_EXPORT_KEEP", 10))),
   },
   exportsDir: process.env.EXPORTS_DIR ?? "/workspace/data/exports",
+  evidence: {
+    /** Root of the evidence volume; files are stored as <org>/<audit>/<storage key>, uploads stream to .tmp/ first. */
+    dir: process.env.EVIDENCE_DIR ?? "/workspace/data/evidence",
+    /** Largest accepted evidence file; a larger upload gets 413. */
+    maxFileBytes: Math.floor(envNumber("EVIDENCE_MAX_FILE_BYTES", 20 * 1024 * 1024)),
+    /** Active attachments per assessment. */
+    maxPerAssessment: Math.floor(envNumber("EVIDENCE_MAX_PER_ASSESSMENT", 20)),
+    /** Total bytes of active attachments per audit. */
+    auditQuotaBytes: Math.floor(envNumber("EVIDENCE_AUDIT_QUOTA_BYTES", 500 * 1024 * 1024)),
+    /** Total bytes of active attachments per client (org), across all its audits. */
+    orgQuotaBytes: Math.floor(envNumber("EVIDENCE_ORG_QUOTA_BYTES", 5 * 1024 * 1024 * 1024)),
+    /**
+     * Uploads are refused unless the evidence volume keeps this much free after the upload and the space reserved
+     * for every other upload in flight. The larger of this and minFreePercent applies.
+     */
+    minFreeBytes: Math.floor(envNumber("EVIDENCE_MIN_FREE_BYTES", 1024 * 1024 * 1024)),
+    /** The same floor as a percentage of the evidence volume's size. */
+    minFreePercent: Math.min(100, Math.max(0, envNumber("EVIDENCE_MIN_FREE_PERCENT", 5))),
+    /** Attachment uploads and removals per user per window. */
+    uploadLimit: Math.floor(envNumber("EVIDENCE_UPLOAD_LIMIT", 30)),
+    uploadWindowSec: envNumber("EVIDENCE_UPLOAD_WINDOW_SEC", 300),
+    /** Uploads one user may have in flight at once (per API process). */
+    maxInFlightPerUser: Math.floor(envNumber("EVIDENCE_MAX_IN_FLIGHT_PER_USER", 2)),
+    /** Uploads all users together may have in flight at once (per API process). */
+    maxInFlightTotal: Math.floor(envNumber("EVIDENCE_MAX_IN_FLIGHT_TOTAL", 4)),
+  },
   trustProxy: process.env.TRUST_PROXY === "1",
   rateLimit: {
     windowMs: envNumber("RATE_LIMIT_WINDOW_MS", 60000),

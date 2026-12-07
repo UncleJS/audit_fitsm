@@ -2,6 +2,14 @@
 // Copyright (C) 2026 UncleJS
 import type { AppBase } from "../app-base";
 import { type AuditFields, auditFieldChange, parseArchivedFlag } from "../archive-logic";
+import {
+  AUDIT_LOCKED_MESSAGE,
+  AuditWriteRejected,
+  insertAssessmentEvent,
+  lockAuditForWrite,
+  runAuditWrite,
+  WriteConflict,
+} from "../audit-write";
 import type { Queryable, RowDataPacket } from "../support";
 import {
   activeOrgExists,
@@ -31,35 +39,13 @@ import {
   withTransaction,
 } from "../support";
 import { dbUtcToIso, isRowConflict, rowVersionOf, type StoredRowStamp, unknownValues } from "../validation";
+import { listAssessmentAttachments } from "./attachments";
 
 const invalidPayload = (label: string, error: { flatten: () => unknown }) => ({
   error: `Invalid ${label} payload`,
   details: error.flatten(),
 });
 
-const insertAssessmentEvent = async (
-  conn: Queryable,
-  assessmentId: number,
-  eventType: string,
-  oldValue: unknown,
-  newValue: unknown,
-  actorUserId: number,
-): Promise<void> => {
-  await conn.execute(
-    `INSERT INTO assessment_events
-     (audit_assessment_id, event_type, old_value_json, new_value_json, actor_user_id)
-   VALUES (?, ?, ?, ?, ?)`,
-    [
-      assessmentId,
-      eventType,
-      oldValue === null ? null : JSON.stringify(oldValue),
-      newValue === null ? null : JSON.stringify(newValue),
-      actorUserId,
-    ],
-  );
-};
-
-const AUDIT_LOCKED_MESSAGE = "Audit is completed and locked for non-lead roles";
 const DUPLICATE_AUDIT_NAME_MESSAGE = "An audit with this name already exists for this client";
 
 const SOURCE_AUDIT_NOT_FOUND_MESSAGE = "Source audit not found";
@@ -72,8 +58,9 @@ type AuditCopyCounts = { scopeTargets: number; assessments: number; detailRespon
  * audit, in the caller's transaction. Copied: active scope targets (cert goal, custom goal, scope), active assessments
  * (score, comment, evidence text, the PII redaction mark) and active detail responses (response and note text), each
  * only for catalog entries that are still active; a score that has since been archived keeps the default
- * 'Select …' score. Conclusions, notes, assessment history, audit events and PDF exports are not copied. Rows keep
- * row_version 1 and the creation defaults (UTC_TIMESTAMP(3)), updated by the caller.
+ * 'Select …' score. Conclusions, notes, assessment history, audit events, PDF exports and evidence attachments
+ * (files and their rows) are not copied. Rows keep row_version 1 and the creation defaults (UTC_TIMESTAMP(3)),
+ * updated by the caller.
  *
  * Locking: the caller holds a shared lock on the source audit row, which every write to its rows must lock first, so
  * the plain (non-locking, MVCC) reads below see its committed state. The transaction's read view is opened by the
@@ -166,69 +153,6 @@ const copyAuditContent = async (
   }
 
   return { scopeTargets: sourceTargets.length, assessments, detailResponses: sourceDetails.length };
-};
-
-// Raised inside a write transaction when the locked audit row no longer permits the write.
-class AuditWriteRejected extends Error {
-  constructor(
-    readonly httpStatus: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-
-// Locks the audit row for the rest of the transaction, so status transitions (which lock the same row)
-// serialize with in-flight writes. Re-validates the lock state the early canAccessAudit check saw. The client row
-// is share-locked too: an archived client's audits take no writes, and the client cannot be archived mid-write.
-const lockAuditForWrite = async (
-  conn: Queryable,
-  auditId: number,
-  options: { canWriteCompleted: boolean; requiredStatus?: string; requiredStatusMessage?: string },
-): Promise<string> => {
-  const [rows] = await conn.query<RowDataPacket[]>(
-    "SELECT status, org_id FROM audits WHERE id = ? AND archived_UTC IS NULL FOR UPDATE",
-    [auditId],
-  );
-  if (!rows.length) throw new AuditWriteRejected(404, "Audit not found");
-  if (!(await activeOrgExists(Number(rows[0].org_id), conn, "share"))) {
-    throw new AuditWriteRejected(404, "Audit not found");
-  }
-  const status = String(rows[0].status);
-  if (status === "completed" && !options.canWriteCompleted) {
-    throw new AuditWriteRejected(409, AUDIT_LOCKED_MESSAGE);
-  }
-  if (options.requiredStatus && status !== options.requiredStatus) {
-    throw new AuditWriteRejected(409, options.requiredStatusMessage ?? "Audit status changed; reload and try again");
-  }
-  return status;
-};
-
-// Raised inside a write transaction when an optimistic-concurrency base no longer matches; nothing is written.
-class WriteConflict extends Error {
-  constructor(readonly conflicts: Array<Record<string, unknown>>) {
-    super("Conflict");
-  }
-}
-
-// Runs a write transaction and maps AuditWriteRejected / WriteConflict to their HTTP status and body.
-const runAuditWrite = async <T>(
-  set: { status?: number | string },
-  fn: Parameters<typeof withTransaction<T>>[0],
-): Promise<{ ok: true; value: T } | { ok: false; body: Record<string, unknown> }> => {
-  try {
-    return { ok: true, value: await withTransaction(fn) };
-  } catch (error) {
-    if (error instanceof AuditWriteRejected) {
-      set.status = error.httpStatus;
-      return { ok: false, body: { error: error.message } };
-    }
-    if (error instanceof WriteConflict) {
-      set.status = 409;
-      return { ok: false, body: { error: "Conflict", conflicts: error.conflicts } };
-    }
-    throw error;
-  }
 };
 
 /** 400 body listing unknown reference values; empty lists are omitted. Returns null when nothing is unknown. */
@@ -1597,6 +1521,11 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
         guidanceByRequirement.set(requirementId, entry);
       }
 
+      // Active evidence attachments per assessment (metadata only; files are fetched through the download route).
+      const attachmentsByAssessment = await listAssessmentAttachments(
+        assessmentRows.map((row) => Number(row.assessment_id)),
+      );
+
       const groups = new Map<string, any>();
 
       for (const row of assessmentRows) {
@@ -1627,6 +1556,7 @@ export const registerAuditRoutes = (app: AppBase): AppBase =>
           evidenceText: row.evidence_text,
           updatedAt: dbUtcToIso(row.updated_UTC),
           version: rowVersionOf(row.row_version),
+          attachments: attachmentsByAssessment.get(Number(row.assessment_id)) ?? [],
         });
       }
 

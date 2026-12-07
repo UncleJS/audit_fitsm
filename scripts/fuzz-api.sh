@@ -77,8 +77,15 @@ log "starting a throwaway CI pod (scripts/ci-strict.sh) on host ports ${FUZZ_WEB
 # Rate limits are raised so the fuzzer measures the API, not the limiter (the limiter has its own adversarial tests).
 # The fuzzer logs in once and never refreshes, so the session must outlive the whole run (setup + MAX_TIME).
 SESSION_TTL_SEC=$((MAX_TIME + 1800))
+# Evidence uploads: the per-user write limit and the in-flight caps are raised like the others, and the size limits
+# are lowered so the run stays small and deterministic (at most 20 files of 256 KiB per assessment, 8 MiB per audit
+# and 16 MiB per client, so the CI evidence volume never holds more than a few MiB however long the run). The
+# upload and removal operations still accept 413, 429 and 507 below, so a limit that does trip is not a failure.
+EVIDENCE_ENV="EVIDENCE_UPLOAD_LIMIT=1000000 EVIDENCE_MAX_FILE_BYTES=262144 EVIDENCE_MAX_PER_ASSESSMENT=20"
+EVIDENCE_ENV+=" EVIDENCE_AUDIT_QUOTA_BYTES=8388608 EVIDENCE_ORG_QUOTA_BYTES=16777216"
+EVIDENCE_ENV+=" EVIDENCE_MAX_IN_FLIGHT_PER_USER=64 EVIDENCE_MAX_IN_FLIGHT_TOTAL=64"
 KEEP_CONTAINERS=1 WEB_PORT="${FUZZ_WEB_PORT}" APP_PORT="${FUZZ_APP_PORT}" \
-  CI_API_ENV="RATE_LIMIT_MAX=1000000 RATE_LIMIT_IP_MAX=1000000 PDF_EXPORT_LIMIT=1000 JWT_TTL_SEC=${SESSION_TTL_SEC} SESSION_MAX_AGE_SEC=${SESSION_TTL_SEC}" \
+  CI_API_ENV="RATE_LIMIT_MAX=1000000 RATE_LIMIT_IP_MAX=1000000 PDF_EXPORT_LIMIT=1000 JWT_TTL_SEC=${SESSION_TTL_SEC} SESSION_MAX_AGE_SEC=${SESSION_TTL_SEC} ${EVIDENCE_ENV}" \
   scripts/ci-strict.sh
 
 log "logging in as ${TEST_ADMIN_EMAIL}"
@@ -151,6 +158,32 @@ read -r ARCHIVE_CLIENT_ID ARCHIVE_AUDIT_ID < <(podman exec -e SESSION_COOKIE -e 
 [[ "${ARCHIVE_CLIENT_ID:-}" =~ ^[1-9][0-9]*$ ]] || die "could not create the archive target client"
 [[ "${ARCHIVE_AUDIT_ID:-}" =~ ^[1-9][0-9]*$ ]] || die "could not create the archive target audit"
 
+# The attachment operations need an assessment that the rest of the run never archives: a separate throwaway audit
+# (the archive target above may be archived at any time) and the first assessment of its workspace.
+log "creating the throwaway audit and assessment for attachments"
+ATTACH_ASSESSMENT_ID="$(podman exec -e SESSION_COOKIE -e API_URL="${API_URL}" "${DEV_CTR}" bun -e '
+  const headers = { "content-type": "application/json", "x-audit-fitsm": "1", cookie: process.env.SESSION_COOKIE };
+  const audit = await fetch(`${process.env.API_URL}/orgs/1/audits`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ name: "Fuzz attachment target", auditDate: "2026-01-01" }),
+  });
+  const auditBody = await audit.json();
+  if (audit.status !== 201 || !Number.isSafeInteger(auditBody.id)) {
+    console.error(`audit create failed: ${audit.status}`);
+    process.exit(1);
+  }
+  const ws = await fetch(`${process.env.API_URL}/audits/${auditBody.id}/workspace`, { headers });
+  const wsBody = await ws.json();
+  const first = (wsBody.groupedProcesses ?? []).flatMap((g) => g.requirements ?? [])[0];
+  if (!ws.ok || !Number.isSafeInteger(first?.assessmentId)) {
+    console.error(`workspace read failed: ${ws.status}`);
+    process.exit(1);
+  }
+  console.log(first.assessmentId);
+')" || true
+[[ "${ATTACH_ASSESSMENT_ID:-}" =~ ^[1-9][0-9]*$ ]] || die "could not create the attachment target assessment"
+
 log "running Schemathesis for up to ${MAX_TIME}s"
 # The cookie belongs to a random-password admin in a pod that is deleted at the end of this run.
 # - The session goes in through Schemathesis' OpenAPI auth config for the spec's `sessionCookie` scheme, not a fixed
@@ -165,6 +198,8 @@ log "running Schemathesis for up to ${MAX_TIME}s"
 #   docs/api-surface.md).
 # - Checks are set in schemathesis.toml, not with --checks/--exclude-checks: CLI check flags override every
 #   per-operation setting. All checks run except unsupported_method.
+# - negative_data_rejection also accepts 413: the fuzzer sometimes builds a body over MAX_REQUEST_BODY_BYTES (5 MiB),
+#   and refusing it with the documented 413 is a correct rejection. The rest is Schemathesis' default list.
 # - Per-operation config (schemathesis.toml below):
 #   - PUT /orgs/{orgId}/users/{userId}/roles always targets the viewer created above. Its negative_data_rejection
 #     check is off because the fixed userId also replaces the out-of-range userId of negative cases, which then
@@ -184,11 +219,16 @@ log "running Schemathesis for up to ${MAX_TIME}s"
 #     that exist only in the database; the spec can only describe their shape, so an unknown code gets the
 #     documented 400 {"error":"Invalid request payload","unknown":{...}}. positive_data_acceptance accepts that 400
 #     for these three operations only; every other check still runs on them.
+#   - The attachment operations always target the throwaway assessment created above (negative_data_rejection off
+#     for the fixed-ID reason). Random bytes are mostly refused with the documented 415 (not an accepted type, or
+#     the extension does not match), and accepted files soon hit the documented 409 (duplicate, or the lowered
+#     quotas), so positive_data_acceptance accepts 409 and 415 for the upload and 409 for the removal.
 set +e
 FUZZ_SESSION="${SESSION_COOKIE#audit_fitsm_session=}" FUZZ_ROLES_USER_ID="${ROLES_TARGET_USER_ID}" \
   FUZZ_ARCHIVE_CLIENT_ID="${ARCHIVE_CLIENT_ID}" FUZZ_ARCHIVE_AUDIT_ID="${ARCHIVE_AUDIT_ID}" \
+  FUZZ_ATTACH_ASSESSMENT_ID="${ATTACH_ASSESSMENT_ID}" \
   podman run -i --rm --pod "${CI_POD_NAME}" --label "${PROJECT_LABEL}" -e FUZZ_SESSION -e FUZZ_ROLES_USER_ID \
-  -e FUZZ_ARCHIVE_CLIENT_ID -e FUZZ_ARCHIVE_AUDIT_ID \
+  -e FUZZ_ARCHIVE_CLIENT_ID -e FUZZ_ARCHIVE_AUDIT_ID -e FUZZ_ATTACH_ASSESSMENT_ID \
   --entrypoint sh "${SCHEMATHESIS_IMAGE}" -c '
     set -eu
     cat >/tmp/openapi.json
@@ -198,6 +238,7 @@ api_key = "\${FUZZ_SESSION}"
 
 [checks]
 unsupported_method.enabled = false
+negative_data_rejection.expected-statuses = ["400", "401", "403", "404", "405", "406", "409", "413", "415", "422", "428", "429", "5xx"]
 
 [[operations]]
 include-name = "PUT /orgs/{orgId}/users/{userId}/roles"
@@ -232,6 +273,26 @@ include-name = [
   "PUT /audits/{auditId}/scope-targets",
 ]
 checks.positive_data_acceptance.expected-statuses = ["2xx", "3xx", "400", "401", "403", "404", "409", "429"]
+
+[[operations]]
+include-name = "POST /assessments/{assessmentId}/attachments"
+parameters = { "path.assessmentId" = "\${FUZZ_ATTACH_ASSESSMENT_ID}" }
+checks.negative_data_rejection.enabled = false
+checks.positive_data_acceptance.expected-statuses = ["2xx", "401", "403", "404", "409", "413", "415", "429", "507"]
+
+[[operations]]
+include-name = "DELETE /assessments/{assessmentId}/attachments/{attachmentId}"
+parameters = { "path.assessmentId" = "\${FUZZ_ATTACH_ASSESSMENT_ID}" }
+checks.negative_data_rejection.enabled = false
+checks.positive_data_acceptance.expected-statuses = ["2xx", "401", "403", "404", "409", "429"]
+
+[[operations]]
+include-name = [
+  "GET /assessments/{assessmentId}/attachments",
+  "GET /assessments/{assessmentId}/attachments/{attachmentId}/download",
+]
+parameters = { "path.assessmentId" = "\${FUZZ_ATTACH_ASSESSMENT_ID}" }
+checks.negative_data_rejection.enabled = false
 EOF
     exec st --config-file /tmp/schemathesis.toml run /tmp/openapi.json "$@"
   ' schemathesis \

@@ -26,6 +26,8 @@ export const auditEventLabel = (eventType: string): string => {
   if (eventType === "audit_archived") return "Audit archived";
   if (eventType === "audit_restored") return "Audit restored";
   if (eventType === "audit_copied") return "Audit created as a copy";
+  if (eventType === "attachment_added") return "Evidence file attached";
+  if (eventType === "attachment_removed") return "Evidence file removed";
   return eventType;
 };
 
@@ -68,6 +70,11 @@ export const auditEventSummary = (event: any): string => {
       `${Number(newValue?.detailResponses ?? 0)} audit details`,
     ].join(", ");
     return `Copied from ${source}: ${counts}`;
+  }
+
+  if (event.event_type === "attachment_added" || event.event_type === "attachment_removed") {
+    const facts = event.event_type === "attachment_added" ? newValue : oldValue;
+    return `Assessment #${event.entity_key || "?"}: ${facts?.fileName ?? "file"}`;
   }
 
   if (event.event_type === "assessment_archived" || event.event_type === "assessment_restored") {

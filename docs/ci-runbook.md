@@ -1,6 +1,6 @@
 # CI Runbook
 
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](../LICENSE) [![CI](https://github.com/UncleJS/audit_fitsm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/UncleJS/audit_fitsm/actions/workflows/ci.yml) [![Bun 1.2.22](https://img.shields.io/badge/Bun-1.2.22-000000?logo=bun)](https://bun.sh) [![Podman: rootless](https://img.shields.io/badge/Podman-rootless-892CA0?logo=podman)](https://podman.io)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](../LICENSE) [![CI](https://github.com/UncleJS/audit_fitsm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/UncleJS/audit_fitsm/actions/workflows/ci.yml) [![Bun 1.4.5](https://img.shields.io/badge/Bun-1.4.5-000000?logo=bun)](https://bun.sh) [![Podman: rootless](https://img.shields.io/badge/Podman-rootless-892CA0?logo=podman)](https://podman.io)
 
 Pipeline overview and troubleshooting for `.github/workflows/ci.yml` and `scripts/ci-strict.sh`.
 
@@ -39,7 +39,7 @@ The workflow runs on pull requests and on pushes to `main`, `master` or `develop
 
 ```mermaid
 flowchart LR
-  subgraph static["static job (Bun 1.2.22)"]
+  subgraph static["static job (Bun 1.4.5)"]
     s1["bun install --frozen-lockfile"] --> s2["ShellCheck scripts/*.sh"] --> s3["UI date-input check"] --> s4["secret scan"] --> s5["lint (Biome)"] --> s6["typecheck"] --> s7["unit tests"]
   end
   subgraph strict["strict-readiness job"]
@@ -69,7 +69,7 @@ Each entry lists the symptom, typical causes and the fix.
 ### Static checks failure
 
 - Symptom: ShellCheck, lint, typecheck, unit tests or the secret scan fail in the static job.
-- Fix: run the same command in a Bun container (for example `bun run lint` inside `docker.io/oven/bun:1.2.22`), never on the host. For the secret scan, replace the literal with a Podman secret or a `<placeholder>`.
+- Fix: run the same command in a Bun container (for example `bun run lint` inside `docker.io/oven/bun:1.4.5`), never on the host. For the secret scan, replace the literal with a Podman secret or a `<placeholder>`.
 
 [↑ Back to TOC](#table-of-contents)
 

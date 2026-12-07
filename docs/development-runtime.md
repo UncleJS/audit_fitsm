@@ -17,7 +17,7 @@ Container-first workflow for the local Audit FitSM stack. The lifecycle scripts 
 
 - rootless Podman only, managed with Quadlet units and `systemctl --user`; no Docker, no `sudo`
 - no bind mounts: the `Containerfile` copies the repo into `/workspace` at build time; data lives in named volumes
-- the dev image (`localhost/audit-fitsm-dev:latest`, UBI 10 minimal + Bun 1.2.22) runs as the non-root user `app`
+- the dev image (`localhost/audit-fitsm-dev:latest`, UBI 10 minimal + Bun 1.4.5) runs as the non-root user `app`
 - the API and the web UI both run in the `audit-fitsm-dev` container, started by `scripts/dev-entrypoint.sh`; if either exits, the container exits and systemd reports it
 - MariaDB 12.3 runs in `audit-fitsm-db` in the same pod and is reached on `127.0.0.1:3306`; its port is never published
 - phpMyAdmin is opt-in (`scripts/install.sh --with-phpmyadmin`), added through the drop-in `quadlet/audit-fitsm-pod.pod.d/phpmyadmin.conf`
@@ -37,7 +37,7 @@ The repo's `quadlet/` directory is the source of truth. `scripts/install.sh` cop
 | `audit-fitsm-dev.build` | `audit-fitsm-dev-build.service` | builds the dev image from `Containerfile` |
 | `audit-fitsm-dev.container` | `audit-fitsm-dev.service` | API + web |
 | `audit-fitsm-phpmyadmin.container` | `audit-fitsm-phpmyadmin.service` | opt-in, `127.0.0.1:1263` |
-| `audit-fitsm-*.volume` | `audit-fitsm-*-volume.service` | named volumes `dev`, `db`, `bun-cache`, `exports`, `backups` |
+| `audit-fitsm-*.volume` | `audit-fitsm-*-volume.service` | named volumes `dev`, `db`, `bun-cache`, `exports`, `backups`, `evidence` |
 
 [↑ Back to TOC](#table-of-contents)
 

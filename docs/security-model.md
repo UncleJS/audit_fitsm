@@ -25,6 +25,7 @@ How Audit FitSM authenticates browsers, protects writes, authorizes org roles, l
 - [Safe redirects](#safe-redirects)
 - [API docs access](#api-docs-access)
 - [Files and exports](#files-and-exports)
+  - [Evidence attachments](#evidence-attachments)
 - [Network exposure](#network-exposure)
 - [Container hardening](#container-hardening)
   - [Image pinning](#image-pinning)
@@ -152,7 +153,8 @@ Archiving sets `archived_UTC` and keeps every row, so a restore brings everythin
   - A successful login stores the client source (IPv4 address, or IPv6 /64) as trusted for that user for `LOGIN_TRUSTED_SOURCE_RETENTION_DAYS` (default `90`). The source is HMAC-hashed first. Trusted sources are not blocked by the global per-email backstop, so an attacker rotating IPs cannot lock the owner out; they still face the per-IP and per-(email, IP) limits. Untrusted sources stay blocked.
   - Wrong current passwords on `PUT /me/password` count in the same per-email buckets as failed logins (not in the per-IP login bucket, which only `POST /auth/login` uses).
   - The login buckets count IPv6 clients per /64 prefix (IPv4 per address), the same unit trust is granted on, so rotating addresses inside a /64 does not give fresh login buckets.
-- Storage: the login buckets and the per-user PDF export buckets are kept in MariaDB (`rate_limit_buckets`, `login_trusted_sources`; migration `0018`). Keys are stored only as HMAC-SHA256 hashes keyed with `JWT_SECRET`. They persist across API restarts and are shared between instances. A database error fails closed (the request is not allowed through). Expired rows are purged every `RATE_LIMIT_PURGE_INTERVAL_SEC` (default `300`). Rotating `JWT_SECRET` resets all buckets and trusted sources. The global per-request limiter above stays in memory, per instance.
+- Evidence attachments, per user: uploads and removals share `EVIDENCE_UPLOAD_LIMIT` (default `30`) per `EVIDENCE_UPLOAD_WINDOW_SEC` (default `300`), checked before the upload body is read. At most `EVIDENCE_MAX_IN_FLIGHT_PER_USER` (default `2`) uploads per user and `EVIDENCE_MAX_IN_FLIGHT_TOTAL` (default `4`) in total stream at once (in memory, per instance). The slot is claimed synchronously, before the handler's first `await`, so parallel requests cannot overshoot either cap; past it the upload gets `429` at once.
+- Storage: the login buckets, the per-user PDF export buckets and the attachment buckets are kept in MariaDB (`rate_limit_buckets`, `login_trusted_sources`; migration `0018`). Keys are stored only as HMAC-SHA256 hashes keyed with `JWT_SECRET`. They persist across API restarts and are shared between instances. A database error fails closed (the request is not allowed through). Expired rows are purged every `RATE_LIMIT_PURGE_INTERVAL_SEC` (default `300`). Rotating `JWT_SECRET` resets all buckets and trusted sources. The global per-request limiter above stays in memory, per instance.
 - Exceeding a limit returns `429`.
 - `X-Forwarded-For` is used only when `TRUST_PROXY=1`, and then only its rightmost hop (the one the trusted proxy added).
 
@@ -164,7 +166,9 @@ Request bodies are validated with zod. Invalid payloads return `400`, duplicate 
 
 ### Request limits and strict input
 
-- Bodies are capped at `MAX_REQUEST_BODY_BYTES` (default 5 MiB); larger bodies get `413`.
+- Bodies are capped at `MAX_REQUEST_BODY_BYTES` (default 5 MiB); larger bodies get `413`. The evidence upload route is the one exception: its raw body is streamed to disk and capped at `EVIDENCE_MAX_FILE_BYTES` (default 20 MiB), both on the declared `Content-Length` and while streaming a chunked body.
+- These checks are the app's own. Bun's native `maxRequestBodySize` is a backstop set just above the largest accepted body (`EVIDENCE_MAX_FILE_BYTES` + 1 MiB); a larger declared length gets Bun's own `413`. Bun 1.2.22 crashed (segfault) on the request after that native `413`, so the API runs on Bun 1.4.5, which does not; the adversarial suite sends such lengths, including 20-digit ones, and checks that the API still answers a request on a new connection after each.
+- An evidence upload without a session cookie gets `401` in `onRequest`, before any of its body is read, so only signed-in users get the larger upload cap. Bun 1.4.5 applies backpressure to a request body nobody reads: with the handler blocked on the database for 3 s, a client streaming 64 MiB got only about 6 MiB into the socket and the API's RSS grew by under 3 MiB while it waited. An anonymous upload streaming 64 MiB was cut off with `401` after about 2 MiB, with no RSS growth. An upload that stalls mid-body is closed by the server after about 30 s, which frees its slot.
 - Path IDs must be positive safe integers; anything else is a `400`.
 - Unknown reference values in a write return `400` and nothing is written.
 
@@ -218,6 +222,23 @@ The login page's `?next=` target goes through `safeNextPath` (`apps/web/app/lib/
 PDF downloads resolve `file_path` under `EXPORTS_DIR` and reject `..`. CSV cells that look like spreadsheet formulas are prefixed with a quote. CSV exports accept `bom=0|1` (default `0`); `1` prepends a UTF-8 BOM for Excel, and any other value returns `400`. The BOM sits before the header row, outside every cell.
 
 PDF generation is rate limited per user: `PDF_EXPORT_LIMIT` exports (default `5`) per `PDF_EXPORT_WINDOW_SEC` (default `300`), then `429` with `retry-after`. After each export only the newest `PDF_EXPORT_KEEP` PDFs per audit (default `10`, minimum `1`) are kept; older rows are archived and their files deleted.
+
+### Evidence attachments
+
+Evidence files are user-supplied and served back to other users, so they are handled as hostile:
+
+- Storage: the `audit-fitsm-evidence` named volume at `EVIDENCE_DIR` (`/workspace/data/evidence`), laid out as `<org_id>/<audit_id>/<storage_key>`. The path is built only from numeric IDs and a server-generated UUID and checked by `resolveStoredPath`; the database has no path column and the user's file name never reaches the file system. Files are created with mode `0600`.
+- Upload: the route bypasses body parsing. The body streams to `.tmp/<uuid>.part` (exclusive create) while being counted and hashed (SHA-256); more than `EVIDENCE_MAX_FILE_BYTES` stops the read and returns `413`, and the partial file is deleted. Before streaming, the evidence volume must keep its floor free after the file (statfs), else `507`. Free space counts as taken for every other upload in flight (`EVIDENCE_MAX_FILE_BYTES` each), and the floor is the larger of `EVIDENCE_MIN_FREE_BYTES` (default 1 GiB) and `EVIDENCE_MIN_FREE_PERCENT` (default 5 %) of the volume.
+- Type: decided from the bytes only (PDF, PNG, JPEG, UTF-8 text). HTML, SVG and XML markers in the first 1 KiB, a ZIP end-of-central-directory record in the last 64 KiB, and binary control bytes in text are refused with `415`. The part after the last dot counts as an extension only when it is a known extension of an accepted type (`pdf`, `png`, `jpg`, `jpeg`, `txt`, `text`, `log`). A known extension of a different type is refused with `415`; any other suffix stays part of the name and the canonical extension is appended (`Scan 2026.01.15` → `Scan 2026.01.15.pdf`).
+- Commit: one transaction locks the audit row (`FOR UPDATE`), then the client row (`FOR UPDATE`), re-checks the assessment, audit and client, checks the duplicate and the quotas (`EVIDENCE_MAX_PER_ASSESSMENT` files per assessment, `EVIDENCE_AUDIT_QUOTA_BYTES` per audit, `EVIDENCE_ORG_QUOTA_BYTES` per client, default 5 GiB; each `409`), inserts the row and both events, then renames the file into place and fsyncs its directory before the commit. The client row lock serialises uploads across all audits of one client, so a race for the last quota bytes has exactly one winner (the adversarial suite forces the overlap with two half-sent chunked uploads).
+- Lock order: every writer that locks both takes the audit row first, then the client row. Client rename, archive and restore lock only the client row; nothing locks a client row and then an audit row. Audit writes take the client row in share mode, uploads take it exclusively and directly (never upgraded from a share lock). So no cycle can form; InnoDB deadlock detection remains the backstop.
+- Commit failure: when the transaction fails after the rename, the moved file is deleted only after a lookup by `storage_key` confirms no row exists. If the COMMIT reached the database but its acknowledgement was lost, the row exists and the file is kept; if the lookup itself fails, the file is kept and the sweeper reports it.
+- Download: one query checks the attachment, its assessment, audit and client and the caller's membership; every failure, including a file missing on disk, returns the same `404`. Responses carry `Content-Disposition: attachment` (ASCII `filename` and RFC 8187 `filename*`), `nosniff`, `no-store` and `Content-Security-Policy: default-src 'none'; sandbox`, so a browser that renders the file anyway runs nothing.
+- Removal and archive: removing archives the row and deletes the file after the commit (then fsyncs the directory and sets `file_deleted_UTC`). Archiving an assessment, audit or client deletes no files.
+- Sweeper: every `RATE_LIMIT_PURGE_INTERVAL_SEC` the API deletes only (a) `.tmp/*.part` files older than one hour and (b) stored files older than one hour whose row exists with `archived_UTC` set and `file_deleted_UTC` empty, and then sets `file_deleted_UTC`. A stored file with no row is never deleted: after a database restore the volume can hold files newer than the restored rows. Such files are logged as orphans (count and key prefixes). If the attachments table is empty the stored files are not looked at, and if it cannot be read the sweep stops.
+- Backup and restore: `scripts/backup-db.sh` covers the database only. The files need the `audit-fitsm-evidence` volume too: `scripts/backup-evidence.sh` and `scripts/restore-evidence.sh` export and import it with `podman volume export` / `import` while the pod is stopped. Restore both from the same point in time.
+- Logs: `attachment_rejected` (with a `reason`), `attachment_added` and `attachment_removed` security log lines carry IDs only, never file names or content.
+- Virus scanning is not done yet: every row has `scan_status='not_scanned'`.
 
 [↑ Back to TOC](#table-of-contents)
 

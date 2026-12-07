@@ -2,7 +2,7 @@
 // Copyright (C) 2026 UncleJS
 
 /** Route parameters that carry numeric database IDs; every one is validated with `parseIdParam`. */
-export const ID_PARAM_NAMES = ["orgId", "auditId", "assessmentId", "userId", "exportId"] as const;
+export const ID_PARAM_NAMES = ["orgId", "auditId", "assessmentId", "userId", "exportId", "attachmentId"] as const;
 
 /**
  * Parses a path ID: decimal digits only, a positive safe integer (1 .. 2^53-1). Anything else, including

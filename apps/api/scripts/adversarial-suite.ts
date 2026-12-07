@@ -2549,6 +2549,594 @@ const main = async (): Promise<void> => {
     );
   });
 
+  // ================================================================ evidence attachments
+  // Raw octet-stream uploads, type sniffing, quotas, the per-user write limit and the download headers. Every user
+  // here is fresh, so the per-user attachment bucket (EVIDENCE_UPLOAD_LIMIT, default 30 per 300 s) starts empty.
+  await createUser(orgA, "att.auditor", ["auditor"]);
+  const attAuditor = await login(emailFor("att.auditor"), USER_PASSWORD);
+  await createUser(orgA, "att.auditor2", ["auditor"]);
+  const attAuditor2 = await login(emailFor("att.auditor2"), USER_PASSWORD);
+  await createUser(orgA, "att.lead", ["lead_auditor"]);
+  const attLead = await login(emailFor("att.lead"), USER_PASSWORD);
+  await createUser(orgA, "att.flood", ["auditor"]);
+  const attFlood = await login(emailFor("att.flood"), USER_PASSWORD);
+  const attViewer = sessions.viewer;
+  const auditAtt = await createAudit(orgA, `ADV attachments ${stamp}`);
+  await setStatus(auditAtt, "in_progress");
+  const attReqs = allRequirements(await getWorkspace(auditAtt));
+  const attA = attReqs[0].assessmentId;
+  const attB = attReqs[1].assessmentId;
+  const attArchiveReq = attReqs[2].assessmentId;
+  const doneAssessmentId = allRequirements(await getWorkspace(auditDone))[0].assessmentId;
+  const evidenceDir = process.env.EVIDENCE_DIR ?? "/workspace/data/evidence";
+
+  const enc = (text: string) => new TextEncoder().encode(text);
+  const cat = (...parts: Array<string | number[]>): Uint8Array => {
+    const chunks = parts.map((p) => (typeof p === "string" ? enc(p) : Uint8Array.from(p)));
+    const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+    let at = 0;
+    for (const c of chunks) {
+      out.set(c, at);
+      at += c.length;
+    }
+    return out;
+  };
+  const PDF_BYTES = enc(`%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n% adv ${stamp}\n%%EOF\n`);
+  const JPEG_HEAD = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01];
+  const ZIP_TAIL = [0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+  type UploadOptions = { csrf?: boolean; contentType?: string };
+  const upload = async (
+    assessmentId: number,
+    fileName: string,
+    data: Uint8Array | string | ReadableStream<Uint8Array>,
+    session: string,
+    options: UploadOptions = {},
+  ): Promise<ApiResponse> => {
+    const headers: Record<string, string> = { "content-type": options.contentType ?? "application/octet-stream" };
+    if (options.csrf !== false) headers["x-audit-fitsm"] = "1";
+    if (session) headers.cookie = session;
+    const started = Date.now();
+    const res = await fetch(
+      `${apiBase}/assessments/${assessmentId}/attachments?fileName=${encodeURIComponent(fileName)}`,
+      {
+        method: "POST",
+        headers,
+        body: typeof data === "string" ? enc(data) : data,
+        signal: AbortSignal.timeout(60_000),
+        // @ts-expect-error duplex is needed for a streamed request body
+        duplex: "half",
+      },
+    );
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { status: res.status, headers: res.headers, text, json, ms: Date.now() - started };
+  };
+  const listOf = async (assessmentId: number, session = adminSession) =>
+    api("GET", `/assessments/${assessmentId}/attachments`, { session });
+  const downloadOf = async (assessmentId: number, attachmentId: number, session = adminSession) =>
+    fetch(`${apiBase}/assessments/${assessmentId}/attachments/${attachmentId}/download`, {
+      headers: { cookie: session },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  const partFiles = async (): Promise<string[]> => {
+    const { readdir } = await import("node:fs/promises");
+    try {
+      return (await readdir(`${evidenceDir}/.tmp`)).filter((n) => n.endsWith(".part"));
+    } catch {
+      return [];
+    }
+  };
+
+  // Raw sockets, because Bun's fetch client sends a whole request body before it reads the response. rawRequest
+  // writes the head at once; `write` sends more of the body until the status line has arrived.
+  const { connect } = await import("node:net");
+  const apiUrl = new URL(apiBase);
+  const rawRequest = (head: string, timeoutMs = 15_000) => {
+    let answered = false;
+    const socket = connect(Number(apiUrl.port || 80), apiUrl.hostname);
+    socket.write(head);
+    const status = new Promise<string>((resolve, reject) => {
+      let buf = "";
+      const finish = (error: Error | null, line = "") => {
+        if (answered) return;
+        answered = true;
+        socket.destroy();
+        if (error) reject(error);
+        else resolve(line);
+      };
+      socket.setTimeout(timeoutMs, () => finish(new Error("timeout")));
+      socket.on("data", (d) => {
+        buf += d.toString("latin1");
+        if (buf.includes("\r\n")) finish(null, buf.split("\r\n")[0] ?? "");
+      });
+      socket.on("error", (error) => finish(error));
+      socket.on("close", () => finish(new Error(`closed without a response (${JSON.stringify(buf.slice(0, 80))})`)));
+    });
+    const write = async (data: string | Buffer): Promise<void> => {
+      if (answered || socket.destroyed) return;
+      if (!socket.write(data)) await new Promise((r) => socket.once("drain", r));
+    };
+    return { status, write, answered: () => answered };
+  };
+  const uploadHead = (assessmentId: number, fileName: string, session: string, lengthHeader: string) =>
+    `POST /assessments/${assessmentId}/attachments?fileName=${encodeURIComponent(fileName)} HTTP/1.1\r\n` +
+    `Host: ${apiUrl.host}\r\nContent-Type: application/octet-stream\r\n${lengthHeader}\r\nx-audit-fitsm: 1\r\n` +
+    `${session ? `cookie: ${session}\r\n` : ""}\r\n`;
+  const chunkFrame = (data: string | Buffer): Buffer => {
+    const bytes = Buffer.from(data);
+    return Buffer.concat([Buffer.from(`${bytes.length.toString(16)}\r\n`), bytes, Buffer.from("\r\n")]);
+  };
+  const CHUNKED_END = "0\r\n\r\n";
+  // Every over-cap case is followed by this: the API must still answer a request on a NEW connection.
+  const expectAlive = async (after: string): Promise<void> => {
+    const line = await rawRequest(
+      `GET /health HTTP/1.1\r\nHost: ${apiUrl.host}\r\nConnection: close\r\n\r\n`,
+    ).status.catch((error: unknown) => String(error));
+    if (!/^HTTP\/1\.1 200/.test(line)) fail(`the API does not answer on a new connection after ${after}: ${line}`);
+  };
+  const maxFileBytes = Number(process.env.EVIDENCE_MAX_FILE_BYTES ?? 20 * 1024 * 1024);
+
+  let pdfId = 0;
+  await check(
+    "D",
+    "attachments: auditor uploads a PDF -> 201, listed, in the workspace and both event logs",
+    async () => {
+      const res = await upload(attA, "Policy scan.pdf", PDF_BYTES, attAuditor);
+      expectStatus(res, 201, "upload");
+      pdfId = Number(res.json?.id);
+      if (res.json?.fileName !== "Policy scan.pdf" || res.json?.contentType !== "application/pdf") {
+        fail(`unexpected view ${describe(res)}`);
+      }
+      if (res.json?.scanStatus !== "not_scanned" || res.json?.sizeBytes !== PDF_BYTES.length) fail(describe(res));
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(String(res.json?.createdUTC))) fail("createdUTC");
+      const list = await listOf(attA, attViewer);
+      expectOk(list, "viewer list");
+      if (!(list.json as Array<{ id: number }>).some((a) => a.id === pdfId)) fail("not listed");
+      const ws = await getWorkspace(auditAtt, attViewer);
+      const req = allRequirements(ws).find((r) => r.assessmentId === attA) as any;
+      if (!req?.attachments?.some((a: { id: number }) => a.id === pdfId)) fail("missing from the workspace payload");
+      if (!(await historyOf(attA)).events.some((e) => e.event_type === "attachment_added")) fail("no assessment event");
+      const auditEvents = ((ws as any).auditEvents ?? []) as Array<{ event_type: string }>;
+      if (!auditEvents.some((e) => e.event_type === "attachment_added")) fail("no audit event");
+    },
+  );
+
+  await check(
+    "D",
+    "attachments: download headers (type, filename*, nosniff, no-store, sandbox CSP) and bytes",
+    async () => {
+      if (!pdfId) fail("no upload to download");
+      const res = await downloadOf(attA, pdfId, attViewer);
+      if (res.status !== 200) fail(`download ${res.status}`);
+      const h = res.headers;
+      if (h.get("content-type") !== "application/pdf") fail(`content-type ${h.get("content-type")}`);
+      const cd = h.get("content-disposition") ?? "";
+      if (cd !== "attachment; filename=\"Policy scan.pdf\"; filename*=UTF-8''Policy%20scan.pdf") fail(`cd ${cd}`);
+      if (h.get("x-content-type-options") !== "nosniff") fail("nosniff");
+      if (!(h.get("cache-control") ?? "").includes("no-store")) fail(`cache-control ${h.get("cache-control")}`);
+      if (h.get("content-security-policy") !== "default-src 'none'; sandbox")
+        fail(`csp ${h.get("content-security-policy")}`);
+      const body = new Uint8Array(await res.arrayBuffer());
+      if (Buffer.compare(Buffer.from(body), Buffer.from(PDF_BYTES)) !== 0) fail("bytes differ");
+    },
+  );
+
+  await check("D", "attachments: the same bytes again on the assessment -> 409", async () => {
+    expectStatus(await upload(attA, "copy.pdf", PDF_BYTES, attAuditor), 409, "duplicate");
+  });
+
+  for (const [label, name, expected] of [
+    ["../ traversal", "../../../etc/passwd.txt", "passwd.txt"],
+    ["..\\ traversal", "..\\..\\windows\\system.ini.txt", "system.ini.txt"],
+    ["NUL and RLO", "inv\u0000oice\u202efdp.txt", "invoicefdp.txt"],
+    ["device name", "CON.txt", "_CON.txt"],
+  ] as const) {
+    await check("A", `attachments: fileName with ${label} is cleaned to '${expected}'`, async () => {
+      const res = await upload(attA, name, `cleaned name ${label} ${stamp}\n`, attAuditor);
+      expectStatus(res, 201, "upload");
+      if (res.json?.fileName !== expected) fail(`stored as ${JSON.stringify(res.json?.fileName)}`);
+    });
+  }
+
+  for (const [label, name, data] of [
+    ["PDF+HTML", "report.pdf", cat("%PDF-1.4\n<html><script>alert(1)</script></html>")],
+    ["SVG renamed to .png", "chart.png", enc('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>')],
+    ["HTML as .txt", "notes.txt", enc("<!doctype html><script>alert(document.cookie)</script>")],
+    ["JPEG+ZIP", "photo.jpg", cat(JPEG_HEAD, [0xff, 0xd9], "PK", [3, 4], "payload", ZIP_TAIL)],
+    ["executable", "tool.txt", cat([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0])],
+    ["PNG named .pdf", "image.pdf", cat([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13], "IHDR")],
+    ["empty file", "empty.txt", new Uint8Array(0)],
+  ] as const) {
+    await check("A", `attachments: ${label} -> 415, nothing stored`, async () => {
+      const before = ((await listOf(attA)).json as unknown[]).length;
+      expectStatus(await upload(attA, name, data, attAuditor), 415, "upload");
+      if (((await listOf(attA)).json as unknown[]).length !== before) fail("a row was stored");
+    });
+  }
+
+  await check("A", "attachments: Content-Type other than application/octet-stream -> 415", async () => {
+    expectStatus(await upload(attA, "a.txt", "x", attAuditor, { contentType: "multipart/form-data" }), 415, "type");
+  });
+
+  await check("A", "attachments: declared Content-Length over the cap -> 413 before the body is read", async () => {
+    // Just over the app's cap (its JSON 413) and far over Bun's native limit (Bun's own 413), each followed by a
+    // request on a new connection: Bun 1.2.22 crashed on the request after its native 413.
+    for (const length of [maxFileBytes + 1, 1024 * 1024 * 1024]) {
+      const req = rawRequest(uploadHead(attA, "big.pdf", attAuditor, `Content-Length: ${length}`));
+      await req.write("%PDF-1.4\n");
+      const status = await req.status;
+      if (!/^HTTP\/1\.1 413/.test(status)) fail(`Content-Length ${length}: got ${status}`);
+      await expectAlive(`Content-Length ${length}`);
+    }
+  });
+
+  await check("A", "attachments: 20-digit Content-Length values -> 400/413, and the API stays up", async () => {
+    for (const length of [
+      "18446744073709551616",
+      "18446744073709551615",
+      "99999999999999999999",
+      "10000000000000000000",
+    ]) {
+      for (const [label, head] of [
+        ["upload", uploadHead(attA, "huge.pdf", attAuditor, `Content-Length: ${length}`)],
+        [
+          "login",
+          `POST /auth/login HTTP/1.1\r\nHost: ${apiUrl.host}\r\nContent-Type: application/json\r\n` +
+            `Content-Length: ${length}\r\nx-audit-fitsm: 1\r\n\r\n{}`,
+        ],
+      ] as const) {
+        const status = await rawRequest(head).status.catch((error: unknown) => String(error));
+        if (!/^HTTP\/1\.1 (400|413)/.test(status)) fail(`${label} with Content-Length ${length}: got ${status}`);
+        await expectAlive(`${label} with Content-Length ${length}`);
+      }
+    }
+  });
+
+  await check("A", "attachments: chunked body over the cap -> 413, no .part file left", async () => {
+    // Chunks of 1 MiB go out one at a time (about 10 ms apart); the 413 must arrive before all 64 are written (the
+    // server stopped reading at the cap).
+    const frame = chunkFrame(Buffer.alloc(1024 * 1024, 0x61));
+    const req = rawRequest(uploadHead(attA, "big.txt", attAuditor, "Transfer-Encoding: chunked"), 30_000);
+    let written = 0;
+    const feeding = (async () => {
+      while (!req.answered() && written < 64) {
+        await req.write(frame);
+        written += 1;
+        // Paced like a fast real client, so the server's 413 can arrive before loopback has sent everything.
+        await Bun.sleep(10);
+      }
+      await req.write(CHUNKED_END);
+    })();
+    const status = await req.status;
+    await feeding;
+    if (!/^HTTP\/1\.1 413/.test(status)) fail(`got ${status}`);
+    if (written >= 64) fail("all 64 MiB were written before the 413 arrived");
+    await Bun.sleep(300);
+    const left = await partFiles();
+    if (left.length) fail(`.part files left: ${left.join(",")}`);
+    await expectAlive("the chunked over-cap upload");
+  });
+
+  await check("A", "attachments: upload without a session cookie -> 401 before any body is read", async () => {
+    // Only the head is sent: if the server waited for the declared 10 MiB or for chunks, this would time out.
+    for (const lengthHeader of [`Content-Length: ${10 * 1024 * 1024}`, "Transfer-Encoding: chunked"]) {
+      const status = await rawRequest(uploadHead(attA, "anon.pdf", "", lengthHeader), 5_000).status;
+      if (!/^HTTP\/1\.1 401/.test(status)) fail(`${lengthHeader}: got ${status}`);
+    }
+    // An anonymous chunked upload that keeps sending is cut off too.
+    const req = rawRequest(uploadHead(attA, "anon.txt", "", "Transfer-Encoding: chunked"), 10_000);
+    const frame = chunkFrame(Buffer.alloc(1024 * 1024, 0x61));
+    let written = 0;
+    const feeding = (async () => {
+      while (!req.answered() && written < 32) {
+        await req.write(frame);
+        written += 1;
+        await Bun.sleep(10);
+      }
+    })();
+    const status = await req.status;
+    await feeding;
+    if (!/^HTTP\/1\.1 401/.test(status)) fail(`streaming anonymous upload: got ${status}`);
+    if (written >= 32) fail("all 32 MiB were written before the 401 arrived");
+    await expectAlive("the anonymous uploads");
+  });
+
+  await check(
+    "F",
+    "attachments: in-flight uploads capped per user and in total -> 429, slots freed after",
+    async () => {
+      const perUser = Number(process.env.EVIDENCE_MAX_IN_FLIGHT_PER_USER ?? 2);
+      const total = Number(process.env.EVIDENCE_MAX_IN_FLIGHT_TOTAL ?? 4);
+      if (perUser < 1 || total < 1 || total > 12) {
+        skip(`EVIDENCE_MAX_IN_FLIGHT_TOTAL=${total} is outside what this case drives`);
+      }
+      const slotUsers: string[] = [];
+      for (let i = 0; i <= Math.ceil(total / perUser); i += 1) {
+        await createUser(orgA, `att.slot${i}`, ["auditor"]);
+        slotUsers.push(await login(emailFor(`att.slot${i}`), USER_PASSWORD));
+      }
+      // Hold `total` uploads open mid-body: each has sent one chunk and waits.
+      const held = Array.from({ length: total }, (_, i) => {
+        const session = slotUsers[Math.floor(i / perUser)] as string;
+        const req = rawRequest(uploadHead(attA, `held${i}.txt`, session, "Transfer-Encoding: chunked"), 60_000);
+        return { req, session };
+      });
+      for (const { req } of held) await req.write(chunkFrame(`held upload ${stamp}\n`));
+      await Bun.sleep(500);
+      try {
+        const lastSession = slotUsers[slotUsers.length - 1] as string;
+        const busy = await upload(attA, "busy.txt", `busy ${stamp}`, lastSession);
+        expectStatus(busy, 429, "upload past the total cap");
+        if (!String(busy.json?.error ?? "").includes("busy")) fail(`total-cap message ${describe(busy)}`);
+        if (perUser <= total) {
+          const own = await upload(attA, "own.txt", `own ${stamp}`, held[0]?.session as string);
+          expectStatus(own, 429, "upload past the per-user cap");
+          if (!String(own.json?.error ?? "").includes("in progress")) fail(`per-user message ${describe(own)}`);
+        }
+      } finally {
+        // A NUL byte makes every held upload fail the type check (415): nothing is stored.
+        for (const { req } of held) {
+          await req.write(chunkFrame(Buffer.from([0x00])));
+          await req.write(CHUNKED_END);
+        }
+      }
+      const statuses = await Promise.all(held.map(({ req }) => req.status.catch((error: unknown) => String(error))));
+      if (!statuses.every((line) => /^HTTP\/1\.1 415/.test(line))) fail(`held uploads ended ${statuses.join(" | ")}`);
+      const after = await upload(
+        attA,
+        "after.txt",
+        `after the held uploads ${stamp}\n`,
+        slotUsers[slotUsers.length - 1] as string,
+      );
+      expectStatus(after, 201, "upload once the slots are free");
+      await expectAlive("the held uploads");
+    },
+  );
+
+  await check("A", "attachments: missing CSRF header -> 403, anonymous -> 401", async () => {
+    expectStatus(await upload(attA, "a.txt", "csrf", attAuditor, { csrf: false }), 403, "no csrf");
+    expectStatus(await upload(attA, "a.txt", "anon", ""), 401, "anonymous");
+    const del = await api("DELETE", `/assessments/${attA}/attachments/${pdfId}`, { session: attAuditor, csrf: false });
+    expectStatus(del, 403, "delete without csrf");
+  });
+
+  await check("B", "attachments: viewer upload -> 403, viewer list and download -> 200", async () => {
+    expectStatus(await upload(attA, "v.txt", `viewer ${stamp}`, attViewer), 403, "viewer upload");
+    expectOk(await listOf(attA, attViewer), "viewer list");
+    if ((await downloadOf(attA, pdfId, attViewer)).status !== 200) fail("viewer download");
+  });
+
+  await check("B", "attachments: auditor upload to a completed audit -> 409", async () => {
+    expectStatus(await upload(doneAssessmentId, "late.txt", `late ${stamp}`, attAuditor), 409, "completed");
+  });
+
+  await check("E", "attachments: other client's list, upload, download, delete -> the same 404", async () => {
+    const outsider = sessions.outsider;
+    const missing = await downloadOf(attA, 999_999_999, outsider);
+    const missingText = await missing.text();
+    const cross = await downloadOf(attA, pdfId, outsider);
+    const crossText = await cross.text();
+    if (cross.status !== 404 || missing.status !== 404 || crossText !== missingText) {
+      fail(`download ${cross.status} ${crossText} vs ${missing.status} ${missingText}`);
+    }
+    expectStatus(await listOf(attA, outsider), 404, "list");
+    expectStatus(await upload(attA, "x.txt", `outsider ${stamp}`, outsider), 404, "upload");
+    expectStatus(
+      await api("DELETE", `/assessments/${attA}/attachments/${pdfId}`, { session: outsider }),
+      404,
+      "delete",
+    );
+    expectStatus(await listOf(bAssessmentId, attAuditor), 404, "A's auditor lists B");
+    expectStatus(
+      await upload(bAssessmentId, "x.txt", `a into b ${stamp}`, attAuditor),
+      404,
+      "A's auditor uploads to B",
+    );
+  });
+
+  await check("E", "attachments: mismatched assessment/attachment pair -> 404", async () => {
+    if ((await downloadOf(attB, pdfId)).status !== 404) fail("download via another assessment of the same audit");
+    if ((await downloadOf(bAssessmentId, pdfId)).status !== 404) fail("download via another client's assessment");
+    expectStatus(
+      await api("DELETE", `/assessments/${attB}/attachments/${pdfId}`, { session: adminSession }),
+      404,
+      "del",
+    );
+    if ((await downloadOf(attA, pdfId)).status !== 200) fail("the real pair no longer downloads");
+  });
+
+  await check(
+    "D",
+    "attachments: removal rules (other auditor 403, viewer 403, stale baseVersion 409, own 200)",
+    async () => {
+      const res = await upload(attB, "own.txt", `own file ${stamp}\n`, attAuditor);
+      expectStatus(res, 201, "upload");
+      const id = Number(res.json.id);
+      const version = Number(res.json.rowVersion);
+      const path = `/assessments/${attB}/attachments/${id}`;
+      expectStatus(await api("DELETE", path, { session: attAuditor2 }), 403, "another auditor");
+      expectStatus(await api("DELETE", path, { session: attViewer }), 403, "viewer");
+      const stale = await api("DELETE", `${path}?baseVersion=${version + 5}`, { session: attAuditor });
+      expectStatus(stale, 409, "stale");
+      if (stale.json?.conflicts?.[0]?.attachmentId !== id) fail(`conflict body ${describe(stale)}`);
+      expectStatus(await api("DELETE", `${path}?baseVersion=abc`, { session: attAuditor }), 400, "bad baseVersion");
+      expectOk(await api("DELETE", `${path}?baseVersion=${version}`, { session: attAuditor }), "own removal");
+      if ((await downloadOf(attB, id)).status !== 404) fail("still downloads after removal");
+      expectStatus(await api("DELETE", path, { session: attAuditor }), 404, "second removal");
+      if (!(await historyOf(attB)).events.some((e) => e.event_type === "attachment_removed")) fail("no removal event");
+      const lead = await upload(attB, "by-auditor.txt", `lead removes ${stamp}\n`, attAuditor);
+      expectStatus(lead, 201, "upload 2");
+      expectOk(await api("DELETE", `/assessments/${attB}/attachments/${lead.json.id}`, { session: attLead }), "lead");
+      const db = await directDb();
+      const [rows] = await db.query(
+        "SELECT storage_key, file_deleted_UTC FROM assessment_attachments WHERE id IN (?, ?)",
+        [id, lead.json.id],
+      );
+      const { stat } = await import("node:fs/promises");
+      for (const row of rows) {
+        if (!row.file_deleted_UTC) fail("file_deleted_UTC not set");
+        const gone = await stat(`${evidenceDir}/${orgA}/${auditAtt}/${row.storage_key}`).then(
+          () => false,
+          () => true,
+        );
+        if (!gone) fail("file still on disk");
+      }
+    },
+  );
+
+  await check("D", "attachments: archived assessment and audit -> 404; restore brings the file back", async () => {
+    const res = await upload(attArchiveReq, "keep.txt", `kept across archive ${stamp}\n`, attAuditor);
+    expectStatus(res, 201, "upload");
+    const id = Number(res.json.id);
+    expectOk(
+      await api("POST", `/assessments/${attArchiveReq}/archive`, { session: adminSession }),
+      "archive assessment",
+    );
+    if ((await downloadOf(attArchiveReq, id)).status !== 404) fail("download of an archived assessment");
+    expectStatus(await listOf(attArchiveReq), 404, "list of an archived assessment");
+    expectStatus(await upload(attArchiveReq, "n.txt", `n ${stamp}`, attAuditor), 404, "upload to archived");
+    expectStatus(
+      await api("DELETE", `/assessments/${attArchiveReq}/attachments/${id}`, { session: attLead }),
+      404,
+      "del",
+    );
+    expectOk(await api("POST", `/assessments/${attArchiveReq}/restore`, { session: adminSession }), "restore");
+    if ((await downloadOf(attArchiveReq, id)).status !== 200) fail("not back after the assessment restore");
+
+    expectOk(await api("POST", `/audits/${auditAtt}/archive`, { session: attLead }), "archive audit");
+    if ((await downloadOf(attArchiveReq, id)).status !== 404) fail("download in an archived audit");
+    expectStatus(await listOf(attArchiveReq), 404, "list in an archived audit");
+    expectStatus(await upload(attArchiveReq, "n.txt", `n2 ${stamp}`, attAuditor), 404, "upload in archived audit");
+    expectOk(await api("POST", `/audits/${auditAtt}/restore`, { session: attLead }), "restore audit");
+    const back = await downloadOf(attArchiveReq, id);
+    if (back.status !== 200 || (await back.text()) !== `kept across archive ${stamp}\n`) fail("not back after restore");
+  });
+
+  await check("D", "attachments: archived client -> 404; restore brings the file back", async () => {
+    const orgAtt = await createClient(`ADV att client ${stamp}`);
+    const auditC = await createAudit(orgAtt, `ADV att client audit ${stamp}`);
+    const cAssessment = allRequirements(await getWorkspace(auditC))[0].assessmentId;
+    const res = await upload(cAssessment, "client.txt", `client archive ${stamp}\n`, adminSession);
+    expectStatus(res, 201, "upload");
+    expectOk(await api("POST", `/clients/${orgAtt}/archive`, { session: adminSession }), "archive client");
+    if ((await downloadOf(cAssessment, Number(res.json.id))).status !== 404) fail("download in an archived client");
+    expectStatus(await listOf(cAssessment), 404, "list in an archived client");
+    expectOk(await api("POST", `/clients/${orgAtt}/restore`, { session: adminSession }), "restore client");
+    if ((await downloadOf(cAssessment, Number(res.json.id))).status !== 200) fail("not back after the restore");
+  });
+
+  await check("D", "attachments: copying an audit does not copy its attachments", async () => {
+    const res = await api("POST", `/orgs/${orgA}/audits`, {
+      session: attLead,
+      body: { name: `ADV att copy ${stamp}`, auditDate: "2026-06-15", copyFromAuditId: auditAtt },
+    });
+    expectStatus(res, 201, "copy");
+    const copied = allRequirements(await getWorkspace(Number(res.json.id))) as any[];
+    if (copied.some((r) => r.attachments?.length)) fail("attachments were copied");
+  });
+
+  await check("D", "attachments: 21st file on one assessment -> 409 (EVIDENCE_MAX_PER_ASSESSMENT=20)", async () => {
+    const quotaAudit = await createAudit(orgA, `ADV att count ${stamp}`);
+    const target = allRequirements(await getWorkspace(quotaAudit))[0].assessmentId;
+    for (let i = 0; i < 20; i += 1) {
+      expectStatus(await upload(target, `f${i}.txt`, `file ${i} ${stamp}\n`, attLead), 201, `file ${i}`);
+    }
+    expectStatus(await upload(target, "f20.txt", `file 20 ${stamp}\n`, attLead), 409, "21st file");
+  });
+
+  await check("D", "attachments: audit byte quota -> 409, and a race for the last bytes has one winner", async () => {
+    const db = await directDb();
+    const quotaAudit = await createAudit(orgA, `ADV att quota ${stamp}`);
+    const qReqs = allRequirements(await getWorkspace(quotaAudit));
+    // A placeholder row (no file) takes all but 100 bytes of the default 500 MiB audit quota.
+    const quotaBytes = Number(process.env.EVIDENCE_AUDIT_QUOTA_BYTES ?? 500 * 1024 * 1024);
+    await db.query(
+      `INSERT INTO assessment_attachments
+         (audit_assessment_id, audit_id, org_id, storage_key, display_name, content_type, file_size_bytes,
+          sha256_hex, uploaded_by)
+       VALUES (?, ?, ?, UUID(), 'placeholder.pdf', 'application/pdf', ?, SHA2(?, 256), ?)`,
+      [qReqs[0].assessmentId, quotaAudit, orgA, quotaBytes - 100, `placeholder ${stamp}`, adminId],
+    );
+    expectStatus(await upload(qReqs[1].assessmentId, "over.txt", "x".repeat(101), attLead), 409, "over quota");
+    // Forced overlap: both uploads send half their body, wait until both handlers are streaming, then finish
+    // together. Both passed every pre-check; the audit row lock lets exactly one take the last bytes.
+    const racers = [
+      rawRequest(uploadHead(qReqs[1].assessmentId, "race1.txt", attLead, "Transfer-Encoding: chunked"), 30_000),
+      rawRequest(uploadHead(qReqs[2].assessmentId, "race2.txt", attAuditor2, "Transfer-Encoding: chunked"), 30_000),
+    ];
+    for (const [i, req] of racers.entries()) await req.write(chunkFrame(String(i).repeat(30)));
+    await Bun.sleep(300);
+    for (const [i, req] of racers.entries())
+      await req.write(Buffer.concat([chunkFrame(String(i).repeat(30)), Buffer.from(CHUNKED_END)]));
+    const statuses = (await Promise.all(racers.map((req) => req.status))).map((line) => line.split(" ")[1]).sort();
+    if (statuses[0] !== "201" || statuses[1] !== "409") fail(`race statuses ${statuses.join(",")}`);
+    await db.query(
+      "UPDATE assessment_attachments SET archived_UTC = UTC_TIMESTAMP(3) WHERE audit_id = ? AND archived_UTC IS NULL",
+      [quotaAudit],
+    );
+  });
+
+  await check("D", "attachments: client byte quota across audits -> 409", async () => {
+    const db = await directDb();
+    const orgQuotaBytes = Number(process.env.EVIDENCE_ORG_QUOTA_BYTES ?? 5 * 1024 * 1024 * 1024);
+    const holderAudit = await createAudit(orgA, `ADV att org quota holder ${stamp}`);
+    const targetAudit = await createAudit(orgA, `ADV att org quota target ${stamp}`);
+    const holder = allRequirements(await getWorkspace(holderAudit))[0].assessmentId;
+    const target = allRequirements(await getWorkspace(targetAudit))[0].assessmentId;
+    const [usedRows] = await db.query(
+      "SELECT COALESCE(SUM(file_size_bytes), 0) AS used FROM assessment_attachments WHERE org_id = ? AND archived_UTC IS NULL",
+      [orgA],
+    );
+    const used = Number((usedRows as Array<{ used: number | string }>)[0]?.used ?? 0);
+    // A placeholder row in another audit takes all but 100 bytes of the client's quota.
+    await db.query(
+      `INSERT INTO assessment_attachments
+         (audit_assessment_id, audit_id, org_id, storage_key, display_name, content_type, file_size_bytes,
+          sha256_hex, uploaded_by)
+       VALUES (?, ?, ?, UUID(), 'placeholder.pdf', 'application/pdf', ?, SHA2(?, 256), ?)`,
+      [holder, holderAudit, orgA, orgQuotaBytes - used - 100, `org placeholder ${stamp}`, adminId],
+    );
+    try {
+      const over = await upload(target, "over.txt", "x".repeat(101), attLead);
+      expectStatus(over, 409, "over the client quota");
+      if (!String(over.json?.error ?? "").includes("client")) fail(`message ${describe(over)}`);
+      expectStatus(await upload(target, "fits.txt", "y".repeat(100), attLead), 201, "exactly at the client quota");
+    } finally {
+      await db.query(
+        "UPDATE assessment_attachments SET archived_UTC = UTC_TIMESTAMP(3) WHERE audit_id IN (?, ?) AND archived_UTC IS NULL",
+        [holderAudit, targetAudit],
+      );
+    }
+  });
+
+  await check("F", "attachments: per-user write limit -> 429 with retry-after (body unread)", async () => {
+    // The bucket is checked before the assessment lookup, so a missing assessment still counts.
+    const limit = Number(process.env.EVIDENCE_UPLOAD_LIMIT ?? 30);
+    let limited: ApiResponse | null = null;
+    for (let i = 0; i <= limit && !limited; i += 1) {
+      const res = await upload(999_999_999, "f.txt", "x", attFlood);
+      if (res.status === 429) limited = res;
+      else if (res.status !== 404) fail(`attempt ${i + 1}: ${describe(res)}`);
+    }
+    if (!limited) fail(`no 429 after ${limit + 1} uploads`);
+    if (!(limited as ApiResponse).headers.get("retry-after")) fail("429 lacks retry-after");
+    // Removals share the bucket and say so.
+    const del = await api("DELETE", `/assessments/${attA}/attachments/${pdfId}`, { session: attFlood });
+    expectStatus(del, 429, "removal past the limit");
+    if (!String(del.json?.error ?? "").includes("removal")) fail(`removal message ${describe(del)}`);
+  });
+
+  await check("D", "attachments: no .part files left after the attachment cases", async () => {
+    const left = await partFiles();
+    if (left.length) fail(`.part files left: ${left.join(",")}`);
+  });
+
   // ================================================================ F. resource abuse (last)
   await check("F", "OPTIONS preflight carries x-content-type-options: nosniff", async () => {
     const res = await api("OPTIONS", "/clients", {

@@ -214,7 +214,9 @@ let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
  * Periodically deletes expired buckets and trusted login sources past their retention. Runs on an unref'd timer
  * (it never keeps the process alive); errors are logged, never thrown. Safe to call more than once.
  */
-export const startProtectedLimitMaintenance = (options: { intervalMs?: number; retentionDays?: number } = {}): void => {
+export const startProtectedLimitMaintenance = (
+  options: { intervalMs?: number; retentionDays?: number; tasks?: Array<() => Promise<void>> } = {},
+): void => {
   if (maintenanceTimer) return;
   const intervalMs = Math.max(1000, options.intervalMs ?? config.rateLimit.purgeIntervalSec * 1000);
   const retentionDays = options.retentionDays ?? config.loginRateLimit.trustedSourceRetentionDays;
@@ -227,6 +229,16 @@ export const startProtectedLimitMaintenance = (options: { intervalMs?: number; r
       await trustedLoginSources.pruneOlderThan(retentionDays);
     } catch (error) {
       console.error(`[rate-limit] ${new Date().toISOString()} maintenance failed`, error);
+    }
+    // Extra housekeeping on the same interval; each task fails on its own.
+    try {
+      for (const task of options.tasks ?? []) {
+        try {
+          await task();
+        } catch (error) {
+          console.error(`[maintenance] ${new Date().toISOString()} task failed`, error);
+        }
+      }
     } finally {
       running = false;
     }

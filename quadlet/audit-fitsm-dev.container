@@ -19,12 +19,14 @@ Environment=DB_USER=audit_app
 Environment=DB_NAME=audit_fitsm
 Environment=APP_PORT=1261
 Environment=EXPORTS_DIR=/workspace/data/exports
+Environment=EVIDENCE_DIR=/workspace/data/evidence
 Environment=BACKUPS_DIR=/workspace/data/backups
 Secret=audit-fitsm-db-password,type=env,target=DB_PASSWORD
 Secret=audit-fitsm-jwt-secret,type=env,target=JWT_SECRET
 Volume=audit-fitsm-dev.volume:/workspace/.dev-volume:Z,U
 Volume=audit-fitsm-bun-cache.volume:/home/app/.bun/install/cache:Z,U
 Volume=audit-fitsm-exports.volume:/workspace/data/exports:Z,U
+Volume=audit-fitsm-evidence.volume:/workspace/data/evidence:Z,U
 Volume=audit-fitsm-backups.volume:/workspace/data/backups:Z,U
 Exec=sh /workspace/scripts/dev-entrypoint.sh
 

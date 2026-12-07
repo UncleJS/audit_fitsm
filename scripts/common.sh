@@ -36,6 +36,7 @@ CI_VOLUMES=(
   "${PROJECT_PREFIX}-db-ci"
   "${PROJECT_PREFIX}-bun-cache-ci"
   "${PROJECT_PREFIX}-exports-ci"
+  "${PROJECT_PREFIX}-evidence-ci"
   "${PROJECT_PREFIX}-backups-ci"
 )
 
@@ -60,8 +61,10 @@ VOLUME_NAMES=(
   "${PROJECT_PREFIX}-db"
   "${PROJECT_PREFIX}-bun-cache"
   "${PROJECT_PREFIX}-exports"
+  "${PROJECT_PREFIX}-evidence"
   "${PROJECT_PREFIX}-backups"
 )
+EVIDENCE_DATA_VOLUME="${PROJECT_PREFIX}-evidence"
 VOLUME_SERVICES=()
 for _vol in "${VOLUME_NAMES[@]}"; do
   VOLUME_SERVICES+=("${_vol}-volume.service")
@@ -88,6 +91,7 @@ CORE_QUADLET_FILES=(
   "${PROJECT_PREFIX}-db.volume"
   "${PROJECT_PREFIX}-bun-cache.volume"
   "${PROJECT_PREFIX}-exports.volume"
+  "${PROJECT_PREFIX}-evidence.volume"
   "${PROJECT_PREFIX}-backups.volume"
 )
 BUILD_QUADLET_FILE="${PROJECT_PREFIX}-dev.build"
@@ -101,7 +105,7 @@ CI_IMAGE="localhost/${PROJECT_PREFIX}-dev:ci"
 BUILT_IMAGES=("${DEV_IMAGE}" "${CI_IMAGE}")
 MARIADB_IMAGE="docker.io/library/mariadb:12.3@sha256:627879448e584e4483ca080e2278c504e222324a745185b4e313a4e9a5ae3bba"
 PMA_IMAGE="docker.io/library/phpmyadmin:5.2.3@sha256:fdc649bd0f1aeef696807e6fe26fb727ccb82aea8505cf2740719b0132ab4fcd"
-BUN_IMAGE="docker.io/oven/bun:1.2.22@sha256:66ba69deede44e3af5dc542def218fdb3bcad2205900ea761dc5623bf973d2df"
+BUN_IMAGE="docker.io/oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18"
 UBI_IMAGE="registry.access.redhat.com/ubi10/ubi-minimal:10.3-1795196920@sha256:d63890a635f8f19177bce1775f74f587a47f4456844f1392456c4e3673a48753"
 # API fuzzer used by scripts/fuzz-api.sh (pulled on demand; removed by uninstall.sh like the other base images).
 SCHEMATHESIS_IMAGE="docker.io/schemathesis/schemathesis:4.35.0@sha256:ea0be63919ce3aec1fb4b1a3d26e20981af9696271b71cf23f37e3a7acd7339e"
@@ -245,6 +249,13 @@ stop_services() {
   for svc in "${ALL_SERVICES[@]}"; do
     systemctl --user stop "${svc}" >/dev/null 2>&1 || true
   done
+}
+
+# Fails when a container that uses the given volume is running (the evidence backup and restore need it idle).
+require_volume_idle() {
+  local volume="$1" users
+  users="$(podman ps --filter "volume=${volume}" --format '{{.Names}}' 2>/dev/null || true)"
+  [[ -z "${users}" ]] || die "volume ${volume} is in use by: ${users//$'\n'/, }. Stop the pod first (scripts/stop.sh)."
 }
 
 reset_failed_services() {

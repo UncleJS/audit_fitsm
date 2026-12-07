@@ -1,6 +1,6 @@
 # Audit FitSM
 
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE) [![CI](https://github.com/UncleJS/audit_fitsm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/UncleJS/audit_fitsm/actions/workflows/ci.yml) [![Bun 1.2.22](https://img.shields.io/badge/Bun-1.2.22-000000?logo=bun)](https://bun.sh) [![Next.js 15](https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs)](https://nextjs.org) [![API: Elysia](https://img.shields.io/badge/API-Elysia-1f2937)](https://elysiajs.com) [![MariaDB 12.3 LTS](https://img.shields.io/badge/MariaDB-12.3_LTS-003545?logo=mariadb)](https://mariadb.org) [![Podman: rootless](https://img.shields.io/badge/Podman-rootless_+_Quadlet-892CA0?logo=podman)](https://podman.io)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE) [![CI](https://github.com/UncleJS/audit_fitsm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/UncleJS/audit_fitsm/actions/workflows/ci.yml) [![Bun 1.4.5](https://img.shields.io/badge/Bun-1.4.5-000000?logo=bun)](https://bun.sh) [![Next.js 15](https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs)](https://nextjs.org) [![API: Elysia](https://img.shields.io/badge/API-Elysia-1f2937)](https://elysiajs.com) [![MariaDB 12.3 LTS](https://img.shields.io/badge/MariaDB-12.3_LTS-003545?logo=mariadb)](https://mariadb.org) [![Podman: rootless](https://img.shields.io/badge/Podman-rootless_+_Quadlet-892CA0?logo=podman)](https://podman.io)
 
 Audit FitSM is a tool for running efficient, structured and repeatable audits against the [FitSM](https://www.fitsm.eu/) service management framework.
 
@@ -80,6 +80,7 @@ flowchart LR
     vdb[("audit-fitsm-db")]
     vexp[("audit-fitsm-exports")]
     vbak[("audit-fitsm-backups")]
+    vevi[("audit-fitsm-evidence")]
     vdev[("audit-fitsm-dev")]
     vcache[("audit-fitsm-bun-cache")]
   end
@@ -92,6 +93,7 @@ flowchart LR
   db --- vdb
   api --- vexp
   api --- vbak
+  api --- vevi
   dev --- vdev
   dev --- vcache
 ```
@@ -239,6 +241,8 @@ It keeps, unless asked:
 | `backup-db.sh` | Write a zip backup to the `audit-fitsm-backups` volume (`/workspace/data/backups`). |
 | `list-backups.sh` | List the backups. |
 | `restore-db.sh /workspace/data/backups/<file>.zip` | Restore a backup. It takes a pre-restore backup first and refuses a dump made for a different database name. The underlying `restore:db` script also accepts `--force` and `--skip-pre-backup`. |
+| `backup-evidence.sh <output.tar>` | Export the `audit-fitsm-evidence` volume (attachment files) with `podman volume export`. The pod must be stopped. Run `backup-db.sh` just before stopping, so the two match. |
+| `restore-evidence.sh <backup.tar>` | Import such a tar into the `audit-fitsm-evidence` volume with `podman volume import`, with the pod stopped. Files of the same name are overwritten and other files are kept. Restore the matching database backup too. |
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -341,6 +345,17 @@ Related settings (reference in `.env.example`, parsed in `apps/api/src/config.ts
 | `PDF_EXPORT_LIMIT` | `5` | PDF exports per user per window. |
 | `PDF_EXPORT_WINDOW_SEC` | `300` | Length of that window in seconds. |
 | `PDF_EXPORT_KEEP` | `10` | Stored PDFs kept per audit (minimum `1`); older ones are deleted. |
+| `EVIDENCE_DIR` | `/workspace/data/evidence` | Where evidence attachments are stored (volume `audit-fitsm-evidence`). |
+| `EVIDENCE_MAX_FILE_BYTES` | `20971520` | Largest evidence file (20 MiB); larger uploads get `413`. |
+| `EVIDENCE_MAX_PER_ASSESSMENT` | `20` | Active attachments per assessment. |
+| `EVIDENCE_AUDIT_QUOTA_BYTES` | `524288000` | Active attachment bytes per audit (500 MiB). |
+| `EVIDENCE_ORG_QUOTA_BYTES` | `5368709120` | Active attachment bytes per client, across all its audits (5 GiB). |
+| `EVIDENCE_MIN_FREE_BYTES` | `1073741824` | Free space the evidence volume must keep (1 GiB) after the upload and the space reserved for every other upload in flight; uploads that would go below get `507`. |
+| `EVIDENCE_MIN_FREE_PERCENT` | `5` | The same floor as a percentage of the volume's size; the larger of the two applies. |
+| `EVIDENCE_UPLOAD_LIMIT` | `30` | Attachment uploads and removals per user per window. |
+| `EVIDENCE_UPLOAD_WINDOW_SEC` | `300` | Length of that window in seconds. |
+| `EVIDENCE_MAX_IN_FLIGHT_PER_USER` | `2` | Uploads one user may stream at the same time. |
+| `EVIDENCE_MAX_IN_FLIGHT_TOTAL` | `4` | Uploads all users together may stream at the same time. |
 | `LOGIN_TRUSTED_SOURCE_RETENTION_DAYS` | `90` | Days a source (IPv4 address or IPv6 /64) stays trusted after a successful login; trusted sources are not blocked by the global per-email backstop. |
 | `RATE_LIMIT_PURGE_INTERVAL_SEC` | `300` | How often expired login/PDF rate-limit rows are purged from MariaDB (`rate_limit_buckets`). Login and PDF buckets persist across API restarts; rotating `JWT_SECRET` resets them. |
 | `WEB_ALLOWED_HOSTS` | `127.0.0.1,localhost` | Web server only, read at runtime (restart after changes). Comma-separated hostnames (no ports) allowed to derive the CSP API origin from the `Host` header when `NEXT_PUBLIC_API_URL` is unset; other hosts get `connect-src 'self'` only. |
@@ -391,9 +406,10 @@ See [docs/ui-date-formatting.md](docs/ui-date-formatting.md).
 - archive-only data lifecycle; audit data is not hard-deleted
 - PDFs are stored under `/workspace/data/exports` (volume `audit-fitsm-exports`)
 - backups are stored under `/workspace/data/backups` (volume `audit-fitsm-backups`)
+- evidence attachments are stored under `/workspace/data/evidence` (volume `audit-fitsm-evidence`). `scripts/backup-db.sh` backs up the database only, not these files, so a full backup needs both: run `scripts/backup-db.sh`, then `scripts/stop.sh`, then `scripts/backup-evidence.sh <file>.tar`. To restore, stop the pod, run `scripts/restore-evidence.sh <file>.tar`, start the pod and run `scripts/restore-db.sh` with the matching database backup. A row whose file is missing answers `404` on download. A file with no row is never deleted: the API's sweeper only logs it as an orphan (count and key prefixes)
 - reporting views: `v_all_results`, `v_certification_results`, `v_gap_analysis`, `v_trends`
 - secrets: `audit-fitsm-db-password`, `audit-fitsm-db-root-password`, `audit-fitsm-jwt-secret` (random, created by `install.sh`)
-- images: `docker.io/library/mariadb:12.3`, `docker.io/library/phpmyadmin:5.2.3` (opt-in), `docker.io/oven/bun:1.2.22`, `registry.access.redhat.com/ubi10/ubi-minimal:10.3-1795196920`
+- images: `docker.io/library/mariadb:12.3`, `docker.io/library/phpmyadmin:5.2.3` (opt-in), `docker.io/oven/bun:1.4.5`, `registry.access.redhat.com/ubi10/ubi-minimal:10.3-1795196920`
 
 [↑ Back to TOC](#table-of-contents)
 

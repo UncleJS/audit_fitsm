@@ -14,6 +14,7 @@ Route inventory for API v0.1. Base URL: `http://127.0.0.1:1261`. The machine-rea
 - [Audits](#audits)
 - [Scope / Targets](#scope--targets)
 - [Assessments](#assessments)
+- [Evidence attachments](#evidence-attachments)
 - [PDF exports](#pdf-exports)
 - [CSV exports](#csv-exports)
 - [Audit details & conclusions](#audit-details--conclusions)
@@ -138,11 +139,11 @@ Behavior notes:
 - `POST /orgs/:orgId/audits` accepts `certGoalLevel` (1-4, the seeded target levels; default 3) and applies it to all process targets at creation
 - `auditDate` must be a real calendar date (`yyyy-MM-dd`) with a year from 1900 to 2999
 - creating an audit in an archived org returns `409 {"error":"Organisation is archived"}` to a system admin and `404` to everyone else
-- `copyFromAuditId` creates the audit as a copy of an earlier audit of the same client, for yearly re-audits. The source may be completed or archived. Copied: the active scope targets (cert goal, custom goal, scope), the active assessments (score, comment and evidence text) and the active detail responses, each only for catalog entries that are still active. Not copied: the conclusion, assessment notes and history, the activity log, PDF exports and the status (the copy starts as `draft`). An assessment archived on the source is not copied; the copy gets a fresh default row for that requirement, like a new audit. Processes and requirements the source has no active row for get the defaults of a new audit, with `certGoalLevel` as their goal. Copied rows start at version 1
+- `copyFromAuditId` creates the audit as a copy of an earlier audit of the same client, for yearly re-audits. The source may be completed or archived. Copied: the active scope targets (cert goal, custom goal, scope), the active assessments (score, comment and evidence text) and the active detail responses, each only for catalog entries that are still active. Not copied: the conclusion, assessment notes and history, the activity log, PDF exports, evidence attachments (files and rows) and the status (the copy starts as `draft`). An assessment archived on the source is not copied; the copy gets a fresh default row for that requirement, like a new audit. Processes and requirements the source has no active row for get the defaults of a new audit, with `certGoalLevel` as their goal. Copied rows start at version 1
 - `copyFromAuditId` errors: a missing ID, or an audit of another client (archived or not), returns `404 {"error":"Source audit not found"}`. Roles and the name check are the same as for a plain create (`403` below lead auditor, duplicate-name `409`). The copy is one transaction: on any error nothing is created
 - a copy records `audit_copied` on the new audit with only the source audit ID (never its name, since the source may be archived and the activity log is visible to every role) and the number of copied scope targets, assessments and detail responses; the activity panel shows "Copied from audit #<id>"
 - the workspace returns `version` (and `updatedAt`) per requirement and per detail row, and on the conclusion, to send back as `baseVersion`
-- `GET /audits/:auditId/workspace` returns the combined payload used by the audit page
+- `GET /audits/:auditId/workspace` returns the combined payload used by the audit page; each requirement carries `attachments`, the active evidence files of its assessment (same shape as the attachment list below)
 - `PUT /audits/:auditId`, archive and restore need lead auditor, org admin or system admin in the audit's client: `401` without a session, `400` for a bad payload, `404 {"error":"Audit not found"}` for a missing or archived audit (restore: a missing one) or for a caller with no role in its client, `403` for members below lead auditor. Lead roles may still edit or archive a completed audit, as with other writes
 - the edit uses the create validators (name 2-255 characters after trimming, a real `auditDate`); an edit that changes nothing returns `200` without writing. A name already used by another active audit in the client returns `409 {"error":"An audit with this name already exists for this client"}`
 - archiving keeps the status; the audit disappears from the audit list, the workspace, trends and exports, and every write to it returns `404`. Restoring an active audit returns `409 {"error":"Audit is already active"}`, and restoring onto a name now used by an active audit returns the duplicate-name `409`
@@ -180,6 +181,38 @@ Behavior notes:
 - the PUT is batched: one locking read of the affected rows, then multi-row writes in chunks of 100
 - the web workspace uses debounced autosave and visible manual save controls for these updates
 - archiving an archived assessment, or restoring an active one, returns `409`
+
+[↑ Back to TOC](#table-of-contents)
+
+## Evidence attachments
+
+- `GET /assessments/:assessmentId/attachments`
+- `POST /assessments/:assessmentId/attachments?fileName=<name>`
+- `GET /assessments/:assessmentId/attachments/:attachmentId/download`
+- `DELETE /assessments/:assessmentId/attachments/:attachmentId?baseVersion=<n>`
+
+| Endpoint | Who | Success | Errors |
+|----------|-----|---------|--------|
+| list | viewer and up | `200` array | `401`; `404` for a missing or archived assessment, audit or client, or another client's assessment |
+| upload | auditor and up | `201` attachment | `400` bad `fileName`; `401` (also before any of the body is read when there is no session cookie); `403` viewer or missing CSRF header; `404` as for the list; `409` completed audit (below lead auditor), duplicate file, file quota, audit or client byte quota; `413` too large; `415` wrong `Content-Type`, not an accepted type, or an extension that does not match; `429` rate limit, too many uploads in flight for the user, or the server busy with other uploads; `507` evidence volume low on space |
+| download | viewer and up | `200` file | `401`; one identical `404` for every failure (missing, archived, other client, mismatched pair, file missing on disk) |
+| remove | the uploader (auditor and up) or lead auditor and up | `200 {"removed":true}` | `400` bad `baseVersion`; `401`; `403`; `404`; `409` completed audit (below lead auditor) or stale `baseVersion` (`{"error":"Conflict","conflicts":[{attachmentId,rowVersion}]}`); `429` removal rate limit (shared with uploads) |
+
+Behavior notes:
+
+- an upload is the raw file as the request body with `Content-Type: application/octet-stream` (no multipart) and the original name in `fileName` (1-1024 characters before cleaning). The body is streamed to disk, never held in memory
+- accepted types: PDF, PNG, JPEG and UTF-8 plain text, decided from the bytes, never from the declared type or the name. Text must be valid UTF-8 without NUL or other binary control bytes (tab, CR, LF, FF and ESC are allowed). A file whose first 1 KiB contains `<html`, `<script`, `<svg` or `<!doctype` (any case; text also `<?xml`) is refused, as is a file with a ZIP end-of-central-directory record in its last 64 KiB. Other trailing data after an image or PDF is accepted
+- the name is cleaned: only the last path segment is kept (both `/` and `\`), control, bidi and zero-width characters and `:*?"<>|` are removed, leading dots and trailing dots and spaces are trimmed, the result is NFC, the stem is capped at 120 characters, and Windows device names (`CON`, `LPT1`, ...) get a `_` prefix. The part after the last dot counts as an extension only if it is a known one (`pdf`; `png`; `jpg`/`jpeg`; `txt`/`text`/`log`). A known extension must match the detected type, else `415`, and is stored in its canonical form (`.jpg`, `.txt`). Any other suffix stays part of the name and the canonical extension is appended (`notes.v2` → `notes.v2.txt`, `page.html` → `page.html.txt`)
+- limits (all configurable): `EVIDENCE_MAX_FILE_BYTES` (default 20 MiB) per file, `EVIDENCE_MAX_PER_ASSESSMENT` (default 20) active files per assessment, `EVIDENCE_AUDIT_QUOTA_BYTES` (default 500 MiB) of active files per audit, `EVIDENCE_ORG_QUOTA_BYTES` (default 5 GiB) of active files per client, and a floor kept free on the evidence volume: the larger of `EVIDENCE_MIN_FREE_BYTES` (default 1 GiB) and `EVIDENCE_MIN_FREE_PERCENT` (default 5) % of the volume, with `EVIDENCE_MAX_FILE_BYTES` reserved for every other upload in flight. The quotas count every active attachment row, including those of archived assessments and audits
+- uploads and removals share a per-user limit of `EVIDENCE_UPLOAD_LIMIT` (default 30) per `EVIDENCE_UPLOAD_WINDOW_SEC` (default 300), checked before the body is read; at most `EVIDENCE_MAX_IN_FLIGHT_PER_USER` (default 2) uploads per user and `EVIDENCE_MAX_IN_FLIGHT_TOTAL` (default 4) in total stream at once. All answer `429` with `retry-after`
+- the same bytes (SHA-256) may be attached to an assessment only once while active (`409`); the response carries `sha256`
+- `scanStatus` is `not_scanned` for now (virus scanning is planned)
+- the attachment view: `{ id, assessmentId, auditId, fileName, contentType, sizeBytes, sha256, scanStatus, rowVersion, uploadedBy, uploadedByName, createdUTC }`
+- downloads send `Content-Disposition: attachment` with an ASCII `filename` and the exact UTF-8 name in `filename*`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and `Content-Security-Policy: default-src 'none'; sandbox`; text is served as `text/plain; charset=utf-8`
+- removal archives the row (`baseVersion` is optional; when sent it must match `rowVersion`) and deletes the file after the commit
+- uploads and removals record `attachment_added` / `attachment_removed` in the assessment history and in the audit activity log
+- archiving an assessment, audit or client deletes no files: the attachments answer `404` while archived and come back on restore
+- copying an audit does not copy its attachments
 
 [↑ Back to TOC](#table-of-contents)
 

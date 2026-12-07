@@ -2,6 +2,7 @@
 // Copyright (C) 2026 UncleJS
 import { jwt } from "@elysiajs/jwt";
 import Elysia, { ParseError, status } from "elysia";
+import { EVIDENCE_STREAM_BODY, isEvidenceUploadRequest } from "./evidence-store";
 import {
   checkIpRequestRateLimit,
   checkRouteRequestRateLimit,
@@ -130,6 +131,11 @@ export const createAppBase = () => {
         return "";
       }
 
+      // An upload is often answered before its body is read (rate limit, role, CSRF, ID check); the unread rest
+      // would stall a reused connection, so every upload response closes it.
+      const evidenceUpload = isEvidenceUploadRequest(request);
+      if (evidenceUpload) set.headers.connection = "close";
+
       // Rate limits come in two steps. The IP-wide bucket is checked here, before routing and before any body is
       // read. The per-route bucket needs Elysia's matched route template, which only exists after routing, so it is
       // checked in onTransform below (and for unmatched paths and bodies that fail to parse, in onError).
@@ -139,9 +145,19 @@ export const createAppBase = () => {
         return rateLimited(set, rate);
       }
 
+      // The larger evidence upload cap is only for callers with a session cookie: an upload without one is refused
+      // here, before any of its body is read (the session itself is verified later, in derive and the handler).
+      if (evidenceUpload && readSessionCookie(request) === null) {
+        set.status = 401;
+        return unauthorized;
+      }
+
       // Declared oversized bodies are refused before anything reads them. Bodies without a Content-Length are
-      // capped while they are read (onParse); Bun's own maxRequestBodySize is only a higher backstop.
-      if (contentLengthExceeds(request.headers.get("content-length"), config.maxRequestBodyBytes)) {
+      // capped while they are read (onParse). Bun's own maxRequestBodySize (see index.ts) sits just above the
+      // evidence upload cap as a backstop. The evidence upload route streams its raw body itself and has its own,
+      // larger cap (EVIDENCE_MAX_FILE_BYTES).
+      const bodyCap = evidenceUpload ? config.evidence.maxFileBytes : config.maxRequestBodyBytes;
+      if (contentLengthExceeds(request.headers.get("content-length"), bodyCap)) {
         set.status = 413;
         // The body is still unread on the socket; reusing the connection would stall the client's next request.
         set.headers.connection = "close";
@@ -156,6 +172,8 @@ export const createAppBase = () => {
       }
     })
     .onParse(async ({ request, contentType }) => {
+      // The evidence upload handler streams the raw body to disk with its own cap; nothing is read here.
+      if (isEvidenceUploadRequest(request)) return EVIDENCE_STREAM_BODY;
       // Requests with only a Content-Length were size-checked in onRequest; the default parsers handle them.
       // A Transfer-Encoding header means the declared length cannot be trusted, so those are capped here too.
       const declaredOnly = request.headers.has("content-length") && !request.headers.has("transfer-encoding");
